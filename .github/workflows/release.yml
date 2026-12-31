@@ -1,0 +1,47 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq ninja-build cmake autoconf automake libtool pkg-config python3-venv flex bison
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" > /dev/null
+      - name: Build engine
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          engine/build.sh
+          gl/build.sh
+      - name: Pack engine source
+        run: >
+          tar -C engine/work --exclude=.git --exclude=glib/b --exclude=pcre2/b --exclude=libffi/aarch64-unknown-linux-android
+          -cJf engine-source.tar.xz qemu glib pcre2 libffi
+      - name: Build signed APK
+        env:
+          KEY_B64: ${{ secrets.TIRA_KEYSTORE_B64 }}
+          TIRA_KEY_PASSWORD: ${{ secrets.TIRA_KEY_PASSWORD }}
+          TIRA_KEYSTORE: ${{ runner.temp }}/release.p12
+        run: |
+          test -n "$KEY_B64" || { echo "Run ./publish.sh first"; exit 1; }
+          echo "$KEY_B64" | base64 -d > "$TIRA_KEYSTORE"
+          ./gradlew --no-daemon assembleRelease
+          rm -f "$TIRA_KEYSTORE"
+          cp app/build/outputs/apk/release/app-release.apk "tiramidroid-${GITHUB_REF_NAME#v}.apk"
+          sha256sum tiramidroid-*.apk engine-source.tar.xz | tee SHA256.txt
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" tiramidroid-*.apk engine-source.tar.xz SHA256.txt --prerelease --verify-tag --title "tiramidroid ${GITHUB_REF_NAME#v}" --notes-file RELEASE_NOTES.md

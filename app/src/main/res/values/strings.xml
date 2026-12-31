@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">tiramidroid</string>
+    <string name="title">Android 13</string>
+    <string name="intro_new">Tiramisu, the Android of the iOS 16 days, in an ordinary app. The system files (%1$d MB) come from Google once.</string>
+    <string name="intro_ready">Tiramisu, the Android of the iOS 16 days, in an ordinary app.</string>
+    <string name="start">Start</string>
+    <string name="download">Download system files</string>
+    <string name="download_do">Accept and download</string>
+    <string name="download_ask">The system files are downloaded once from Google\'s own server (%1$d MB) and checked. Google\'s Android SDK license applies to them (developer.android.com/studio/terms). By downloading you accept that license.</string>
+    <string name="downloading">Downloading… %1$d%%</string>
+    <string name="checking">Checking… %1$d%%</string>
+    <string name="unpacking">Unpacking… %1$d%%</string>
+    <string name="starting">Starting. The first start takes several minutes, later ones less. Keep the app open.</string>
+    <string name="failed">That did not work</string>
+    <string name="no_space">At least %1$d GB of free space is needed.</string>
+    <string name="no_gl">This phone\'s graphics driver lacks something the virtual phone needs.</string>
+    <string name="wipe">Erase virtual phone</string>
+    <string name="wipe_do">Erase</string>
+    <string name="wipe_ask">Erase all apps, files and settings inside the virtual phone? This cannot be undone.</string>
+    <string name="k_power">Power</string>
+    <string name="k_down">Vol −</string>
+    <string name="k_up">Vol +</string>
+    <string name="k_off">Turn off</string>
+    <string name="close_ask">Turn off the virtual phone? What you did in it is kept, except perhaps the last few seconds.</string>
+</resources>

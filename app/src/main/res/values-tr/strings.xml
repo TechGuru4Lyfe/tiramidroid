@@ -1,0 +1,23 @@
+<resources>
+    <string name="intro_new">iOS 16 günlerinin Android\'i Tiramisu, sıradan bir uygulamanın içinde. Sistem dosyaları (%1$d MB) bir kez Google\'dan indirilir.</string>
+    <string name="intro_ready">iOS 16 günlerinin Android\'i Tiramisu, sıradan bir uygulamanın içinde.</string>
+    <string name="start">Başlat</string>
+    <string name="download">Sistem dosyalarını indir</string>
+    <string name="download_do">Kabul et ve indir</string>
+    <string name="download_ask">Sistem dosyaları Google\'ın kendi sunucusundan bir kez indirilir (%1$d MB) ve doğrulanır. Bu dosyalar için Google\'ın Android SDK lisansı geçerlidir (developer.android.com/studio/terms). İndirerek bu lisansı kabul edersin.</string>
+    <string name="downloading">İndiriliyor… %%%1$d</string>
+    <string name="checking">Doğrulanıyor… %%%1$d</string>
+    <string name="unpacking">Açılıyor… %%%1$d</string>
+    <string name="starting">Başlatılıyor. İlk açılış birkaç dakika sürer, sonrakiler daha kısa. Uygulamayı açık tut.</string>
+    <string name="failed">Olmadı</string>
+    <string name="no_space">En az %1$d GB boş alan gerekli.</string>
+    <string name="no_gl">Bu telefonun ekran sürücüsünde sanal telefonun ihtiyaç duyduğu bir özellik eksik.</string>
+    <string name="wipe">Sanal telefonu sıfırla</string>
+    <string name="wipe_do">Sil</string>
+    <string name="wipe_ask">Sanal telefondaki tüm uygulamalar, dosyalar ve ayarlar silinsin mi? Bu geri alınamaz.</string>
+    <string name="k_power">Güç</string>
+    <string name="k_down">Ses −</string>
+    <string name="k_up">Ses +</string>
+    <string name="k_off">Kapat</string>
+    <string name="close_ask">Sanal telefon kapatılsın mı? İçinde yaptıkların kalır, belki son birkaç saniye hariç.</string>
+</resources>

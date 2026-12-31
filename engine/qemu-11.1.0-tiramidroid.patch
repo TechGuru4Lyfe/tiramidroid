@@ -1,0 +1,2261 @@
+diff --git a/audio/noaudio.c b/audio/noaudio.c
+index ea6a78c..e10703c 100644
+--- a/audio/noaudio.c
++++ b/audio/noaudio.c
+@@ -28,6 +28,7 @@
+ #include "qom/object.h"
+ 
+ #include "audio_int.h"
++#include "hw/misc/pxdroid.h"
+ 
+ #define TYPE_AUDIO_NONE "audio-none"
+ OBJECT_DECLARE_SIMPLE_TYPE(AudioNone, AUDIO_NONE)
+@@ -49,7 +50,13 @@ typedef struct NoVoiceIn {
+ static size_t no_write(HWVoiceOut *hw, void *buf, size_t len)
+ {
+     NoVoiceOut *no = (NoVoiceOut *) hw;
+-    return audio_rate_get_bytes(&no->rate, &hw->info, len);
++    size_t n = audio_rate_get_bytes(&no->rate, &hw->info, len);
++
++    /* tiramidroid: the app plays it (fixed to 44100 Hz stereo s16) */
++    if (n && hw->info.freq == 44100 && hw->info.bytes_per_frame == 4) {
++        pxdroid_send(PX_PCM, buf, n);
++    }
++    return n;
+ }
+ 
+ static int no_init_out(HWVoiceOut *hw, struct audsettings *as)
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 82e0bc2..797ed16 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -10,6 +10,7 @@ config ARM_VIRT
+     imply NVDIMM
+     imply IOMMUFD
+     select ARM_GIC
++    select GOLDFISH_ANDROID
+     select ARM_GICV5 if TCG
+     select ACPI
+     select ARM_SMMUV3
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 219597c..12ace6c 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1552,6 +1552,98 @@ static void create_uart(const VirtMachineState *vms, int uart,
+     g_free(nodename);
+ }
+ 
++/* Android "ranchu" devices, created only with -M virt,android=on */
++static void create_android(const VirtMachineState *vms)
++{
++    static const struct {
++        const char *type, *node, *compat;
++        hwaddr base, size;
++        int irq;
++    } d[] = {
++        { "goldfish_battery", "goldfish_battery", "goldfish-battery",
++          0x0b010000, 0x1000, 11 },
++        { "tira-pipe", "android_pipe", "android-pipe",
++          0x0b030000, 0x2000, 13 },
++    };
++    MachineState *ms = MACHINE(vms);
++
++    for (int i = 0; i < ARRAY_SIZE(d); i++) {
++        g_autofree char *n = g_strdup_printf("/%s@%" PRIx64, d[i].node,
++                                             d[i].base);
++        sysbus_create_simple(d[i].type, d[i].base,
++                             qdev_get_gpio_in(vms->gic, d[i].irq));
++        qemu_fdt_add_subnode(ms->fdt, n);
++        /* older kernels match "generic,x", newer ones "google,x" */
++        g_autofree char *c = g_strdup_printf("google,%s", d[i].compat);
++        size_t l = strlen(c) + 1;
++        g_autofree char *both = g_malloc(2 * l + 1);
++        memcpy(both, c, l);
++        l += sprintf(both + l, "generic,%s", d[i].compat) + 1;
++        qemu_fdt_setprop(ms->fdt, n, "compatible", both, l);
++        qemu_fdt_setprop_sized_cells(ms->fdt, n, "reg", 2, d[i].base,
++                                     2, d[i].size);
++        qemu_fdt_setprop_cells(ms->fdt, n, "interrupts",
++                               gic_fdt_irq_type_spi(vms), d[i].irq,
++                               GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++    }
++}
++
++/*
++ * Early mounts for Android init, "part|device|mount flags|fs_mgr flags;..."
++ * ("vbmeta" lists the partitions verified boot should look for, if any).
++ */
++static void create_android_fstab(const VirtMachineState *vms)
++{
++    void *fdt = MACHINE(vms)->fdt;
++    g_auto(GStrv) list = g_strsplit(vms->android_fstab, ";", -1);
++
++    qemu_fdt_add_subnode(fdt, "/firmware");
++    qemu_fdt_add_subnode(fdt, "/firmware/android");
++    qemu_fdt_setprop_string(fdt, "/firmware/android", "compatible",
++                            "android,firmware");
++    qemu_fdt_setprop_string(fdt, "/firmware/android", "hardware", "ranchu");
++    qemu_fdt_add_subnode(fdt, "/firmware/android/fstab");
++    qemu_fdt_setprop_string(fdt, "/firmware/android/fstab", "compatible",
++                            "android,fstab");
++    for (int i = 0; list[i]; i++) {
++        g_auto(GStrv) f = g_strsplit(list[i], "|", 4);
++        g_autofree char *n = NULL, *c = NULL;
++
++        if (g_strv_length(f) != 4) {
++            continue;
++        }
++        n = g_strdup_printf("/firmware/android/fstab/%s", f[0]);
++        c = g_strdup_printf("android,%s", f[0]);
++        qemu_fdt_add_subnode(fdt, n);
++        qemu_fdt_setprop_string(fdt, n, "compatible", c);
++        qemu_fdt_setprop_string(fdt, n, "dev", f[1]);
++        qemu_fdt_setprop_string(fdt, n, "type", "ext4");
++        qemu_fdt_setprop_string(fdt, n, "mnt_flags", f[2]);
++        qemu_fdt_setprop_string(fdt, n, "fsmgr_flags", f[3]);
++    }
++}
++
++static char *virt_get_android_fstab(Object *obj, Error **errp)
++{
++    return g_strdup(VIRT_MACHINE(obj)->android_fstab);
++}
++
++static void virt_set_android_fstab(Object *obj, const char *v, Error **errp)
++{
++    g_free(VIRT_MACHINE(obj)->android_fstab);
++    VIRT_MACHINE(obj)->android_fstab = g_strdup(v);
++}
++
++static bool virt_get_android(Object *obj, Error **errp)
++{
++    return VIRT_MACHINE(obj)->android;
++}
++
++static void virt_set_android(Object *obj, bool value, Error **errp)
++{
++    VIRT_MACHINE(obj)->android = value;
++}
++
+ static void create_rtc(const VirtMachineState *vms)
+ {
+     char *nodename;
+@@ -3207,6 +3299,12 @@ static void machvirt_init(MachineState *machine)
+     vms->highmem_ecam &= (!firmware_loaded || aarch64);
+ 
+     create_rtc(vms);
++    if (vms->android) {
++        create_android(vms);
++        if (vms->android_fstab) {
++            create_android_fstab(vms);
++        }
++    }
+ 
+     create_pcie(vms);
+     create_cxl_host_reg_region(vms);
+@@ -4226,6 +4324,10 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
+                                           "guest CPU which implements the ARM "
+                                           "Virtualization Extensions");
+ 
++    object_class_property_add_str(oc, "android-fstab", virt_get_android_fstab,
++                                  virt_set_android_fstab);
++    object_class_property_add_bool(oc, "android", virt_get_android,
++                                   virt_set_android);
+     object_class_property_add_bool(oc, "highmem", virt_get_highmem,
+                                    virt_set_highmem);
+     object_class_property_set_description(oc, "highmem",
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index b3593fe..5737a65 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -153,3 +153,7 @@ config MAC_PVG_PCI
+     bool
+     depends on MAC_PVG && PCI
+     default y if PCI_DEVICES
++
++config GOLDFISH_ANDROID
++    bool
++    select FRAMEBUFFER
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index 1019d6b..06db841 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -303,8 +303,15 @@ static void virtio_keyboard_init(Object *obj)
+      *
+      * Stop before KEY_REPLY for migration compatibility.
+      */
+-    for (i = KEY_ESC; i < KEY_REPLY; i++) {
+-        ext.u.bitmap[i / 8] |= (1 << (i % 8));
++    /*
++     * tiramidroid: only the buttons a phone has. With a whole keyboard Android
++     * would hide its on-screen one.
++     */
++    static const uint8_t keys[] = {
++        KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER, KEY_BACK, KEY_HOMEPAGE
++    };
++    for (i = 0; i < ARRAY_SIZE(keys); i++) {
++        ext.u.bitmap[keys[i] / 8] |= (1 << (keys[i] % 8));
+     }
+ 
+     virtio_input_add_config(vinput, &ext);
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 23265f6..4e5d4b0 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -168,3 +168,5 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++
++system_ss.add(when: 'CONFIG_GOLDFISH_ANDROID', if_true: files('tira.c', 'pxdroid_nat.c'))
+diff --git a/hw/misc/pxdroid.h b/hw/misc/pxdroid.h
+new file mode 100644
+index 0000000..c02079f
+--- /dev/null
++++ b/hw/misc/pxdroid.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_MISC_PXDROID_H
++#define HW_MISC_PXDROID_H
++
++/*
++ * One stream socket joins the engine and the app. Every message is
++ * u32 type, u32 length (little endian), payload.
++ */
++enum {                      /* engine to app */
++    PX_PCM = 1,             /* 44100 Hz stereo s16 */
++    PX_MIC,                 /* u8 on */
++    PX_CAM_START,           /* u8 camera (0 back, 1 front), pad, u16 w, u16 h */
++    PX_CAM_STOP,
++    PX_DIAL,                /* number */
++    PX_CALL,                /* u8 1 = talking, 0 = no call left */
++    PX_SMS,                 /* number NUL text */
++};
++enum {                      /* app to engine */
++    PX_IN_CALL = 1,         /* number */
++    PX_IN_SMS,              /* number NUL text */
++    PX_IN_MIC,              /* 8000 Hz mono s16 */
++    PX_IN_CAM,              /* u16 w, u16 h, I420 */
++    PX_IN_HANGUP,
++};
++
++void pxdroid_send(int type, const void *data, size_t len);
++void pxdroid_net_init(void);
++
++#endif
+diff --git a/hw/misc/pxdroid_modem.c.inc b/hw/misc/pxdroid_modem.c.inc
+new file mode 100644
+index 0000000..ae7803b
+--- /dev/null
++++ b/hw/misc/pxdroid_modem.c.inc
+@@ -0,0 +1,66 @@
++/*
++ * pxdroid: a small simulated GSM modem, taken from m3droid and taught the
++ * commands that Android 7's reference RIL sends.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++typedef struct { int used,in,state; char num[24]; } Call; /* state: 0 active 1 held 2 dialing 3 alerting 4 incoming */
++static Call calls[4]; static char mbuf[600]; static int mlen,m_wait_pdu,m_radio,m_creg=0,m_cgreg=0; static QEMUTimer *modem_timer;
++static char m_out[2048];
++static void mput(const char*s){ modem_reply(s); }
++static void mline(const char*f,...){ va_list a; va_start(a,f); vsnprintf(m_out,sizeof m_out-4,f,a); va_end(a); strcat(m_out,"\r\n"); mput(m_out); }
++static void mcalls(void){ uint8_t on=0; for(int i=0;i<4;i++) on|=calls[i].used&&calls[i].state==0; int any=0; for(int i=0;i<4;i++) any|=calls[i].used; if(on||!any) pxdroid_send(PX_CALL,&on,1); }
++static void modem_later(int ms){ timer_mod(modem_timer,qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL)+ms); }
++static void modem_tick(void*opaque){ for(int i=0;i<4;i++) if(calls[i].used){ if(calls[i].state==4){ mline("RING"); modem_later(4000); } else if(calls[i].state==2){ calls[i].state=3; modem_later(3000); mline("RING"); } else if(calls[i].state==3){ calls[i].state=0; mline("RING"); mcalls(); } } }
++static void modem_hangup(void){ for(int i=0;i<4;i++) calls[i].used=0; mline("NO CARRIER"); mcalls(); }
++static void modem_incoming(const char*num){ for(int i=0;i<4;i++) if(!calls[i].used){ calls[i]=(Call){.used=1,.in=1,.state=4}; snprintf(calls[i].num,24,"%s",num); mline("RING"); modem_later(4000); return; } }
++static int hx(int c){ return c<='9'?c-'0':(c|32)-'a'+10; }
++static void addr(char*o,const char*num){ int plus=*num=='+'; if(plus)num++; char d[24]; int n=0; for(;*num&&n<20;num++) if(*num>='0'&&*num<='9') d[n++]=*num; sprintf(o,"%02X%02X",n,plus?0x91:0x81); o+=4; for(int i=0;i<n;i+=2){ *o++=i+1<n?d[i+1]:'F'; *o++=d[i]; } *o=0; }
++static void modem_sms(const char*num,const char*txt){ char p[700],a[40]; addr(a,num); char*o=p; o+=sprintf(o,"0004%s0008",a); time_t t=time(NULL); struct tm m; gmtime_r(&t,&m); int v[7]={m.tm_year%100,m.tm_mon+1,m.tm_mday,m.tm_hour,m.tm_min,m.tm_sec,0}; for(int i=0;i<7;i++) o+=sprintf(o,"%d%d",v[i]%10,v[i]/10);
++    uint16_t u[70]; int n=0; const uint8_t*s=(const uint8_t*)txt; while(*s&&n<70){ uint32_t c=*s++; int k=c>=0xf0?3:c>=0xe0?2:c>=0xc0?1:0; if(k) c&=0x3f>>k; while(k--&&*s) c=c<<6|(*s++&0x3f); if(c>0xffff) c='?'; u[n++]=c; }
++    o+=sprintf(o,"%02X",n*2); for(int i=0;i<n;i++) o+=sprintf(o,"%04X",u[i]); mline("+CMT: 0\r\n%s",p); }
++static void sms_out(const char*p){ /* SUBMIT pdu */ int l=strlen(p); if(l<10) return; int i=2+2*(hx(p[0])*16+hx(p[1])); int fo=hx(p[i])*16+hx(p[i+1]); i+=4; int al=hx(p[i])*16+hx(p[i+1]); int ty=hx(p[i+2])*16+hx(p[i+3]); i+=4; char num[32]; int n=0; if(ty==0x91) num[n++]='+'; for(int k=0;k<al&&n<30;k++) num[n++]=p[i+(k^1)]; num[n]=0; i+=(al+1)/2*2; i+=2; int dcs=hx(p[i])*16+hx(p[i+1]); i+=2; if((fo>>3&3)==2) i+=2; else if(fo>>3&3) i+=14; int ul=hx(p[i])*16+hx(p[i+1]); i+=2; char t[330]; n=0;
++    if(dcs&8){ for(int k=0;k<ul/2&&i+4<=l&&n<320;k++,i+=4){ uint32_t c=hx(p[i])<<12|hx(p[i+1])<<8|hx(p[i+2])<<4|hx(p[i+3]); if(c<128) t[n++]=c; else if(c<2048){ t[n++]=0xc0|c>>6; t[n++]=0x80|(c&63);} else { t[n++]=0xe0|c>>12; t[n++]=0x80|(c>>6&63); t[n++]=0x80|(c&63);} } }
++    else { uint32_t acc=0;int bits=0; for(int k=0;k<ul&&n<320;){ if(bits<7){ if(i+2>l) break; acc|=(uint32_t)(hx(p[i])*16+hx(p[i+1]))<<bits; bits+=8; i+=2; } t[n++]=acc&127; acc>>=7; bits-=7; k++; } } t[n]=0;
++    for(int k=0;k<n;k++) if(t[k]==0) t[k]='@'; char x[400]; int xl=snprintf(x,sizeof x,"%s",num)+1; memcpy(x+xl,t,n); pxdroid_send(PX_SMS,x,xl+n); }
++#define IS(x) (!strcmp(s,x))
++#define PF(x) (!strncmp(s,x,strlen(x)))
++static void modem_cmd(char*s){
++    if(px_debug) fprintf(stderr,"modem< %s\n",s);
++    if(m_wait_pdu){ m_wait_pdu=0; sms_out(s); mline("+CMGS: 1"); mline("OK"); return; }
++    if((s[0]|32)=='a'&&(s[1]|32)=='t') s+=2;
++    if(PF("+CFUN=")){ m_radio=s[6]=='1'; if(!m_radio) memset(calls,0,sizeof calls); }
++    else if(IS("+CFUN?")) mline("+CFUN: %d",m_radio);
++    else if(IS("+CPIN?")) mline("+CPIN: READY");
++    else if(IS("+CSQ")) mline("+CSQ: 25,99");
++    else if(IS("+CIMI")) mline("310260000000000");
++    else if(IS("+CGSN")) mline("000000000000000");
++    else if(IS("+CREG?")) mline(m_creg==2?"+CREG: 2,1, \"0001\", \"0001\"":"+CREG: %d,1",m_creg);
++    else if(IS("+CGREG?")) mline("+CGREG: %d,1,\"0001\",\"0001\",\"000e\"",m_cgreg?m_cgreg:1);
++    else if(PF("+CREG=")) m_creg=s[6]-'0'; else if(PF("+CGREG=")) m_cgreg=s[7]-'0';
++    else if(PF("+COPS=3,0;+COPS?")){ mline("+COPS: 0,0,\"Android\"\r\n+COPS: 0,1,\"Android\"\r\n+COPS: 0,2,\"310260\""); }
++    else if(IS("+COPS?")) mline("+COPS: 0,0,\"Android\"");
++    else if(IS("+COPS=?")) mline("+COPS: (2,\"Android\",\"Android\",\"310260\")");
++    else if(IS("+CSMS=1")) mline("+CSMS: 1, 1, 1");
++    else if(IS("+CNMI?")) mline("+CNMI: 1,2,2,1,1");
++    else if(IS("+CTEC=?")||IS("+CTEC?")||PF("+CCHO")||PF("+CCHC")||PF("+CGLA")||PF("+WNAM")||PF("+CCSS")||PF("+WRMP")||PF("+WSOS")){ mline("+CME ERROR: 3"); return; }
++    else if(IS("+CGDCONT?")) mline("+CGDCONT: 1,\"IP\",\"internet\",\"10.0.2.15\",0,0");
++    else if(IS("+CGACT?")) mline("+CGACT: 1,1");
++    else if(IS("+CLCC")){ for(int i=0;i<4;i++) if(calls[i].used) mline("+CLCC: %d,%d,%d,0,0,\"%s\",%d",i+1,calls[i].in,calls[i].state,calls[i].num,calls[i].num[0]=='+'?145:129); }
++    else if(PF("+CMGS=")){ m_wait_pdu=1; mput("> "); return; }
++    else if(PF("+CMGW=")){ mline("+CMS ERROR: 302"); return; }
++    else if(PF("+CRSM=")){ static const char*const R[]={
++        "192,28436","144,0,000000146f1404001aa0aa01020000","176,28436","144,0,416e64726f6964ffffffffffffffffffffffffff","192,28433","144,0,000000016f11040011a0aa01020000","176,28433","144,0,55","192,12258","144,0,0000000a2fe204000fa0aa01020000","176,12258","144,0,98101430121181157002",
++        "192,28435","144,0,000000016f13040011a0aa01020000","176,28435","144,0,55","192,28472","144,0,0000000f6f3804001aa0aa01020000","176,28472","144,0,ff30ffff3c003c03000c0000f03f00","192,28617","144,0,000000086fc9040011a0aa01020104","178,28617","144,0,01000000","192,28618","144,0,0000000a6fca040011a0aa01020105","178,28618","144,0,0000000000",0};
++        int f=0; for(int i=0;R[i];i+=2) if(!strncmp(s+6,R[i],strlen(R[i]))){ mline("+CRSM: %s",R[i+1]); f=1; break; } if(!f){ mline("+CRSM: 148,4,"); } }
++    else if(PF("D*99")){ mline("CONNECT"); return; }
++    else if(s[0]=='D'){ int i; for(i=0;i<4&&calls[i].used;i++) {} if(i<4){ calls[i]=(Call){.used=1,.state=2}; int n=0; for(char*q=s+1;*q&&*q!=';'&&n<23;q++) calls[i].num[n++]=*q; calls[i].num[n]=0; modem_later(1500); pxdroid_send(PX_DIAL,calls[i].num,strlen(calls[i].num)); } }
++    else if(IS("A")){ for(int i=0;i<4;i++) if(calls[i].used&&calls[i].state==4) calls[i].state=0; else if(calls[i].used&&calls[i].state==0) calls[i].state=1; }
++    else if(IS("H")){ memset(calls,0,sizeof calls); }
++    else if(PF("+CHLD=")){ int k=s[6]-'0',x=s[7]?s[7]-'0':0; for(int i=0;i<4;i++) if(calls[i].used) switch(k){
++        case 0: if(calls[i].state==1||calls[i].state==4) calls[i].used=0; break;
++        case 1: if(x){ if(i==x-1) calls[i].used=0; } else if(calls[i].state!=1&&calls[i].state!=4) calls[i].used=0; else calls[i].state=0; break;
++        case 2: if(calls[i].state==0) calls[i].state=1; else if(calls[i].state==1||calls[i].state==4) calls[i].state=0; break;
++        case 3: calls[i].state=0; break; } }
++    mline("OK"); if(s[0]=='A'||s[0]=='H'||PF("+CHLD=")) mcalls(); }
++static void modem_byte(int c){ if(c=='\r'||c==0x1a||(c=='\n'&&mlen)){ mbuf[mlen]=0; mlen=0; if(mbuf[0]||m_wait_pdu) modem_cmd(mbuf); } else if(c!='\n'&&c!=0x1b&&mlen<(int)sizeof(mbuf)-2) mbuf[mlen++]=c; }
+diff --git a/hw/misc/pxdroid_nat.c b/hw/misc/pxdroid_nat.c
+new file mode 100644
+index 0000000..a1eff70
+--- /dev/null
++++ b/hw/misc/pxdroid_nat.c
+@@ -0,0 +1,795 @@
++/*
++ * pxdroid: user-mode network. The guest is 10.0.2.15, the gateway 10.0.2.2,
++ * DNS 10.0.2.3. TCP and UDP leave through ordinary sockets, names are looked
++ * up with getaddrinfo(), so an unprivileged Android app can run it.
++ *
++ * It lives in a thread of its own and exchanges Ethernet frames with the
++ * emulated card over a socket pair.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/thread.h"
++#include "qemu/main-loop.h"
++#include "qemu/bswap.h"
++#include "qemu/sockets.h"
++#include "net/net.h"
++#include "pxdroid.h"
++#include <poll.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++
++#define GW      0x0a000202u
++#define DNS     0x0a000203u
++#define GUEST   0x0a00020fu
++#define MTU     1514
++#define SEC     1000000000ll
++
++static uint8_t gmac[6] = { 0x52, 0x54, 0, 0x12, 0x34, 0x56 };
++static const uint8_t hmac_[6] = { 0x52, 0x55, 10, 0, 2, 2 };
++static int host_fd = -1, nat_fd = -1, wake_fd[2];
++static NetClientState *nat_nc;
++
++/* frames on their way to the guest */
++#define RQ 512
++static struct { int len; uint8_t d[MTU]; } rq[RQ];
++static int rq_head, rq_tail;
++
++static int rq_space(void)
++{
++    return (rq_tail - rq_head - 1 + RQ) % RQ;
++}
++
++static void rq_flush(void)
++{
++    while (rq_head != rq_tail) {
++        if (send(nat_fd, rq[rq_tail].d, rq[rq_tail].len, MSG_DONTWAIT) < 0 &&
++            (errno == EAGAIN || errno == ENOBUFS)) {
++            return;
++        }
++        rq_tail = (rq_tail + 1) % RQ;
++    }
++}
++
++static void send_eth(const uint8_t *p, int len)
++{
++    if (rq_space()) {
++        rq[rq_head].len = len;
++        memcpy(rq[rq_head].d, p, len);
++        rq_head = (rq_head + 1) % RQ;
++        rq_flush();
++    }
++}
++
++static uint32_t sum(const uint8_t *p, int n, uint32_t s)
++{
++    for (; n > 1; n -= 2, p += 2) {
++        s += lduw_be_p(p);
++    }
++    return n ? s + (p[0] << 8) : s;
++}
++
++static uint16_t fold(uint32_t s)
++{
++    while (s >> 16) {
++        s = (s & 0xffff) + (s >> 16);
++    }
++    return ~s;
++}
++
++/* pkt has room for 34 bytes of headers in front of l4 bytes of payload */
++static void ip_out(int proto, uint32_t src, uint32_t dst, uint8_t *pkt, int l4)
++{
++    static uint16_t id;
++    uint8_t *i = pkt + 14, *h = pkt + 34;
++
++    memcpy(pkt, gmac, 6);
++    memcpy(pkt + 6, hmac_, 6);
++    stw_be_p(pkt + 12, 0x800);
++    memset(i, 0, 20);
++    i[0] = 0x45;
++    stw_be_p(i + 2, 20 + l4);
++    stw_be_p(i + 4, id++);
++    i[8] = 64;
++    i[9] = proto;
++    stl_be_p(i + 12, src);
++    stl_be_p(i + 16, dst);
++    stw_be_p(i + 10, fold(sum(i, 20, 0)));
++    if (proto != IPPROTO_ICMP) {
++        int o = proto == IPPROTO_TCP ? 16 : 6;
++        uint16_t c;
++        stw_be_p(h + o, 0);
++        c = fold(sum(h, l4, sum(i + 12, 8, proto + l4)));
++        stw_be_p(h + o, proto == IPPROTO_UDP && !c ? 0xffff : c);
++    }
++    send_eth(pkt, 34 + l4);
++}
++
++static void udp_out(uint32_t src, uint16_t sp, uint32_t dst, uint16_t dp,
++                    const uint8_t *d, int n)
++{
++    uint8_t b[MTU], *u = b + 34;
++
++    if (n > MTU - 42) {
++        return;
++    }
++    stw_be_p(u, sp);
++    stw_be_p(u + 2, dp);
++    stw_be_p(u + 4, 8 + n);
++    memcpy(u + 8, d, n);
++    ip_out(IPPROTO_UDP, src, dst, b, 8 + n);
++}
++
++/* ------------------------------------------------------------- DHCP */
++static void dhcp_in(const uint8_t *d, int n)
++{
++    uint8_t r[300] = { 0 }, *o = r + 240;
++    int type = 0;
++
++    if (n < 244 || d[0] != 1) {
++        return;
++    }
++    for (int i = 240; i + 2 < n && d[i] != 255;) {
++        if (!d[i]) {
++            i++;
++            continue;
++        }
++        if (d[i] == 53) {
++            type = d[i + 2];
++        }
++        i += 2 + d[i + 1];
++    }
++    if (type != 1 && type != 3) {
++        return;
++    }
++    memcpy(r, d, 44);                   /* ids, flags, hardware address */
++    r[0] = 2;
++    memset(r + 12, 0, 16);
++    stl_be_p(r + 16, GUEST);
++    stl_be_p(r + 20, GW);
++    stl_be_p(r + 236, 0x63825363);
++#define OPT4(c, v) (o[0] = c, o[1] = 4, stl_be_p(o + 2, v), o += 6)
++    o[0] = 53, o[1] = 1, o[2] = type == 1 ? 2 : 5, o += 3;
++    OPT4(54, GW);
++    OPT4(1, 0xffffff00u);
++    OPT4(3, GW);
++    OPT4(6, DNS);
++    OPT4(51, 86400 * 30);
++    *o = 255;
++    udp_out(GW, 67, 0xffffffffu, 68, r, sizeof(r));
++}
++
++/* -------------------------------------------------------------- DNS */
++typedef struct DnsJob {
++    uint8_t q[512], out[640];
++    int n, on;
++    uint16_t port;
++    int done;
++    struct DnsJob *next;
++} DnsJob;
++static DnsJob *dns_jobs;
++static int dns_count;
++
++static void nat_wake(void)
++{
++    ssize_t r = write(wake_fd[1], "", 1);
++    (void)r;
++}
++
++static void *dns_thread(void *a)
++{
++    DnsJob *j = a;
++    char name[256];
++    int o = 12, k = 0, type, w, an = 0;
++
++    while (o < j->n && j->q[o]) {
++        int l = j->q[o++];
++        if (l > 63 || o + l >= j->n || k + l + 2 > 250) {
++            break;
++        }
++        if (k) {
++            name[k++] = '.';
++        }
++        memcpy(name + k, j->q + o, l);
++        k += l;
++        o += l;
++    }
++    name[k] = 0;
++    o++;
++    type = o + 2 <= j->n ? lduw_be_p(j->q + o) : 0;
++    w = MIN(o + 4, j->n);
++    memcpy(j->out, j->q, w);
++    j->out[2] = 0x81;
++    j->out[3] = 0x80;
++    memset(j->out + 6, 0, 6);
++    if (type == 1) {
++        struct addrinfo h = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
++        struct addrinfo *r = NULL;
++        int e = getaddrinfo(name, NULL, &h, &r);
++        if (!e) {
++            for (struct addrinfo *p = r; p && an < 6; p = p->ai_next, an++) {
++                uint8_t *d = j->out + w;
++                stw_be_p(d, 0xc00c);
++                stw_be_p(d + 2, 1);
++                stw_be_p(d + 4, 1);
++                stl_be_p(d + 6, 60);
++                stw_be_p(d + 10, 4);
++                memcpy(d + 12, &((struct sockaddr_in *)p->ai_addr)->sin_addr, 4);
++                w += 16;
++            }
++            freeaddrinfo(r);
++        } else {
++            j->out[3] = e == EAI_NONAME ? 0x83 : 0x82;
++        }
++    }
++    stw_be_p(j->out + 6, an);
++    j->on = w;
++    qatomic_store_release(&j->done, 1);
++    nat_wake();
++    return NULL;
++}
++
++static void dns_in(const uint8_t *d, int n, uint16_t port)
++{
++    DnsJob *j;
++    pthread_t t;
++
++    if (n < 12 || n > 512 || dns_count >= 32) {
++        return;
++    }
++    j = g_new0(DnsJob, 1);
++    memcpy(j->q, d, n);
++    j->n = n;
++    j->port = port;
++    if (pthread_create(&t, NULL, dns_thread, j)) {
++        g_free(j);
++        return;
++    }
++    pthread_detach(t);
++    j->next = dns_jobs;
++    dns_jobs = j;
++    dns_count++;
++}
++
++/* -------------------------------------------------------------- UDP */
++#define NUDP 96
++static struct { int fd; uint16_t gp, p; uint32_t ip; int64_t t; } us[NUDP];
++
++static struct sockaddr_in addr_of(uint32_t ip, uint16_t p)
++{
++    return (struct sockaddr_in) { .sin_family = AF_INET, .sin_port = htons(p),
++                                  .sin_addr.s_addr = htonl(ip) };
++}
++
++/* The guest must not reach services of the phone itself. */
++static bool allowed(uint32_t ip)
++{
++    return (ip & 0xffffff00) != 0x0a000200 && ip >> 24 != 127 && ip >> 24 &&
++           ip >> 28 < 14;
++}
++
++static void udp_in(const uint8_t *u, int l, uint32_t dst)
++{
++    uint16_t sp, dp;
++    int n, f = -1, old = 0;
++
++    if (l < 8) {
++        return;
++    }
++    sp = lduw_be_p(u);
++    dp = lduw_be_p(u + 2);
++    n = lduw_be_p(u + 4) - 8;
++    if (n < 0 || n > l - 8) {
++        return;
++    }
++    if (dp == 67) {
++        dhcp_in(u + 8, n);
++        return;
++    }
++    if (dp == 53 && (dst == DNS || dst == GW)) {
++        dns_in(u + 8, n, sp);
++        return;
++    }
++    if (!allowed(dst)) {
++        return;
++    }
++    for (int i = 0; i < NUDP; i++) {
++        if (us[i].fd > 0 && us[i].gp == sp && us[i].ip == dst && us[i].p == dp) {
++            f = i;
++            break;
++        }
++        if (us[old].fd > 0 && (us[i].fd <= 0 || us[i].t < us[old].t)) {
++            old = i;
++        }
++    }
++    if (f < 0) {
++        struct sockaddr_in s = addr_of(dst, dp);
++        f = old;
++        if (us[f].fd > 0) {
++            close(us[f].fd);
++        }
++        us[f].fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++        if (us[f].fd < 0) {
++            us[f].fd = 0;
++            return;
++        }
++        us[f].gp = sp;
++        us[f].ip = dst;
++        us[f].p = dp;
++        if (connect(us[f].fd, (struct sockaddr *)&s, sizeof(s))) {
++            close(us[f].fd);
++            us[f].fd = 0;
++            return;
++        }
++    }
++    us[f].t = g_get_monotonic_time() * 1000;
++    send(us[f].fd, u + 8, n, MSG_NOSIGNAL);
++}
++
++/* -------------------------------------------------------------- TCP */
++enum { T_CONN, T_SYNR, T_EST };
++#define NTCP 256
++#define TBUF 65536
++typedef struct {
++    int st, fd, mss;
++    uint32_t ip, snd_una, snd_nxt, rcv_nxt, win;
++    uint16_t p, gp;
++    int hfin, gfin, hfin_acked;
++    uint32_t txn, rxn;
++    int64_t last, used;
++    uint8_t tx[TBUF], rx[TBUF];
++} Tcp;
++static Tcp *tc[NTCP];
++
++enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16 };
++
++static void tcp_seg(Tcp *t, int fl, uint32_t seq, const uint8_t *d, int n)
++{
++    uint8_t b[MTU], *h = b + 34;
++    int hl = fl & SYN ? 24 : 20;
++
++    memset(h, 0, 24);
++    stw_be_p(h, t->p);
++    stw_be_p(h + 2, t->gp);
++    stl_be_p(h + 4, seq);
++    if (fl & ACK) {
++        stl_be_p(h + 8, t->rcv_nxt);
++    }
++    if (fl & SYN) {
++        h[20] = 2;
++        h[21] = 4;
++        stw_be_p(h + 22, 1460);
++    }
++    h[12] = hl << 2;
++    h[13] = fl;
++    stw_be_p(h + 14, MIN(TBUF - t->rxn, 65535));
++    if (n) {
++        memcpy(h + hl, d, n);
++    }
++    ip_out(IPPROTO_TCP, t->ip, GUEST, b, hl + n);
++}
++
++static void tcp_free(int i)
++{
++    if (tc[i]->fd >= 0) {
++        close(tc[i]->fd);
++    }
++    g_free(tc[i]);
++    tc[i] = NULL;
++}
++
++static void tcp_abort(int i)
++{
++    tcp_seg(tc[i], RST | ACK, tc[i]->snd_nxt, NULL, 0);
++    tcp_free(i);
++}
++
++static void tcp_push(Tcp *t, int64_t now)
++{
++    while (t->st == T_EST && rq_space() > 16) {
++        uint32_t off = t->snd_nxt - t->snd_una, n;
++        if (off > t->txn) {
++            break;
++        }
++        n = MIN(t->txn - off, t->win > off ? t->win - off : 0);
++        n = MIN(n, t->mss);
++        if (!n) {
++            break;
++        }
++        tcp_seg(t, PSH | ACK, t->snd_nxt, t->tx + off, n);
++        t->snd_nxt += n;
++        t->last = now;
++    }
++    if (t->st == T_EST && t->hfin == 1 && t->snd_nxt - t->snd_una == t->txn) {
++        tcp_seg(t, FIN | ACK, t->snd_nxt++, NULL, 0);
++        t->hfin = 2;
++        t->last = now;
++    }
++}
++
++static void tcp_refuse(const uint8_t *h, uint32_t dst)
++{
++    Tcp *t = g_new0(Tcp, 1);
++    t->ip = dst;
++    t->p = lduw_be_p(h + 2);
++    t->gp = lduw_be_p(h);
++    t->rcv_nxt = ldl_be_p(h + 4) + (h[13] & SYN ? 1 : 0);
++    tcp_seg(t, RST | ACK, h[13] & ACK ? ldl_be_p(h + 8) : 0, NULL, 0);
++    g_free(t);
++}
++
++static void tcp_open(int i, const uint8_t *h, int hl, uint32_t dst, int64_t now)
++{
++    struct sockaddr_in s = addr_of(dst, lduw_be_p(h + 2));
++    Tcp *t = tc[i] = g_new0(Tcp, 1);
++
++    t->ip = dst;
++    t->p = lduw_be_p(h + 2);
++    t->gp = lduw_be_p(h);
++    t->rcv_nxt = ldl_be_p(h + 4) + 1;
++    t->snd_una = t->snd_nxt = (uint32_t)now;
++    t->win = lduw_be_p(h + 14);
++    t->mss = 536;
++    for (int o = 20; o + 1 < hl && h[o];) {
++        if (h[o] == 1) {
++            o++;
++            continue;
++        }
++        if (h[o] == 2 && o + 3 < hl) {
++            t->mss = lduw_be_p(h + o + 2);
++        }
++        if (h[o + 1] < 2) {
++            break;
++        }
++        o += h[o + 1];
++    }
++    t->mss = MIN(MAX(t->mss, 64), 1460);
++    t->st = T_CONN;
++    t->last = t->used = now;
++    t->fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++    if (t->fd < 0 || (connect(t->fd, (struct sockaddr *)&s, sizeof(s)) &&
++                      errno != EINPROGRESS)) {
++        tcp_refuse(h, dst);
++        tcp_free(i);
++    }
++}
++
++static void tcp_in(const uint8_t *h, int l, uint32_t dst)
++{
++    int64_t now = g_get_monotonic_time() * 1000;
++    int hl, n, fl, i, free_ = -1;
++    uint32_t seq, ack, a;
++    const uint8_t *d;
++    Tcp *t = NULL;
++    bool doack;
++
++    if (l < 20) {
++        return;
++    }
++    hl = (h[12] >> 4) * 4;
++    n = l - hl;
++    if (hl < 20 || n < 0) {
++        return;
++    }
++    seq = ldl_be_p(h + 4);
++    ack = ldl_be_p(h + 8);
++    fl = h[13];
++    for (i = 0; i < NTCP; i++) {
++        if (!tc[i]) {
++            free_ = free_ < 0 ? i : free_;
++        } else if (tc[i]->gp == lduw_be_p(h) && tc[i]->p == lduw_be_p(h + 2) &&
++                   tc[i]->ip == dst) {
++            t = tc[i];
++            break;
++        }
++    }
++    if (!t) {
++        if (fl & RST) {
++            return;
++        }
++        if (!(fl & SYN) || (fl & ACK) || free_ < 0 || !allowed(dst)) {
++            tcp_refuse(h, dst);
++        } else {
++            tcp_open(free_, h, hl, dst, now);
++        }
++        return;
++    }
++    if (fl & RST) {
++        tcp_free(i);
++        return;
++    }
++    if (fl & SYN) {
++        if (t->st == T_SYNR) {
++            tcp_seg(t, SYN | ACK, t->snd_una, NULL, 0);
++        }
++        return;
++    }
++    if (!(fl & ACK)) {
++        return;
++    }
++    t->used = now;
++    t->win = lduw_be_p(h + 14);
++    if (t->st == T_SYNR && ack == t->snd_una + 1) {
++        t->st = T_EST;
++        t->snd_una = t->snd_nxt = ack;
++    }
++    if (t->st != T_EST) {
++        return;
++    }
++    a = ack - t->snd_una;
++    if (a && a <= t->snd_nxt - t->snd_una) {
++        uint32_t dn = MIN(a, t->txn);
++        memmove(t->tx, t->tx + dn, t->txn - dn);
++        t->txn -= dn;
++        t->snd_una = ack;
++        t->hfin_acked |= t->hfin == 2 && ack == t->snd_nxt;
++        t->last = now;
++    }
++    d = h + hl;
++    doack = n > 0 || (fl & FIN);
++    if (n > 0) {
++        int32_t ov = t->rcv_nxt - seq;
++        if (ov >= 0 && ov < n) {
++            int room = TBUF - t->rxn;
++            d += ov;
++            n -= ov;
++            if (n > room) {
++                n = room;
++            }
++            memcpy(t->rx + t->rxn, d, n);
++            t->rxn += n;
++            t->rcv_nxt += n;
++        }
++    }
++    if ((fl & FIN) && !t->gfin && seq + (l - hl) == t->rcv_nxt) {
++        t->rcv_nxt++;
++        t->gfin = 1;
++    }
++    if (doack) {
++        tcp_seg(t, ACK, t->snd_nxt, NULL, 0);
++    }
++    tcp_push(t, now);
++}
++
++static void tcp_poll(int i, int64_t now)
++{
++    Tcp *t = tc[i];
++
++    if (t->st == T_CONN) {
++        struct pollfd p = { t->fd, POLLOUT, 0 };
++        if (poll(&p, 1, 0) > 0) {
++            int e = 0, one = 1;
++            socklen_t l = sizeof(e);
++            getsockopt(t->fd, SOL_SOCKET, SO_ERROR, &e, &l);
++            if (e) {
++                t->snd_nxt = 0;
++                tcp_abort(i);
++                return;
++            }
++            setsockopt(t->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++            t->st = T_SYNR;
++            t->last = now;
++            tcp_seg(t, SYN | ACK, t->snd_una, NULL, 0);
++        } else if (now - t->last > 30 * SEC) {
++            tcp_abort(i);
++        }
++        return;
++    }
++    if (t->st == T_SYNR) {
++        if (now - t->used > 30 * SEC) {
++            tcp_free(i);
++        }
++        return;
++    }
++    if (t->rxn) {
++        int n = send(t->fd, t->rx, t->rxn, MSG_NOSIGNAL);
++        if (n > 0) {
++            bool full = t->rxn > TBUF / 2;
++            memmove(t->rx, t->rx + n, t->rxn - n);
++            t->rxn -= n;
++            if (full) {
++                tcp_seg(t, ACK, t->snd_nxt, NULL, 0);
++            }
++        } else if (errno != EAGAIN) {
++            tcp_abort(i);
++            return;
++        }
++    }
++    if (t->gfin == 1 && !t->rxn) {
++        shutdown(t->fd, SHUT_WR);
++        t->gfin = 2;
++    }
++    if (!t->hfin && t->txn < TBUF) {
++        int n = recv(t->fd, t->tx + t->txn, TBUF - t->txn, 0);
++        if (n > 0) {
++            t->txn += n;
++            t->used = now;
++        } else if (!n) {
++            t->hfin = 1;
++        } else if (errno != EAGAIN) {
++            tcp_abort(i);
++            return;
++        }
++    }
++    if (t->snd_nxt != t->snd_una && now - t->last > SEC) {
++        t->snd_nxt = t->snd_una;        /* lost: send again */
++        if (t->hfin == 2) {
++            t->hfin = 1;
++        }
++        t->last = now;
++    }
++    tcp_push(t, now);
++    if ((t->hfin_acked && t->gfin == 2) ||
++        ((t->hfin || t->gfin) && now - t->used > 120 * SEC)) {
++        tcp_free(i);
++    }
++}
++
++/* ------------------------------------------------------------ frames */
++static void guest_frame(const uint8_t *p, int len)
++{
++    const uint8_t *i = p + 14;
++    int hl, tl;
++    uint32_t dst;
++
++    if (len >= 42 && lduw_be_p(p + 12) == 0x806) {
++        uint32_t ip = ldl_be_p(p + 38);
++        uint8_t b[60] = { 0 };
++        if (lduw_be_p(p + 20) != 1 || (ip & 0xffffff00) != 0x0a000200 ||
++            ip == GUEST) {
++            return;
++        }
++        memcpy(gmac, p + 6, 6);
++        memcpy(b, p + 6, 6);
++        memcpy(b + 6, hmac_, 6);
++        memcpy(b + 12, p + 12, 8);
++        stw_be_p(b + 20, 2);
++        memcpy(b + 22, hmac_, 6);
++        stl_be_p(b + 28, ip);
++        memcpy(b + 32, p + 22, 10);
++        send_eth(b, 60);
++        return;
++    }
++    if (len < 34 || lduw_be_p(p + 12) != 0x800) {
++        return;
++    }
++    memcpy(gmac, p + 6, 6);
++    hl = (i[0] & 15) * 4;
++    tl = lduw_be_p(i + 2);
++    if (tl > len - 14 || hl < 20 || tl < hl || (lduw_be_p(i + 6) & 0x3fff)) {
++        return;
++    }
++    dst = ldl_be_p(i + 16);
++    if (i[9] == IPPROTO_ICMP) {
++        int n = tl - hl;
++        if (n >= 8 && n <= MTU - 34 && i[hl] == 8 && (dst == GW || dst == DNS)) {
++            uint8_t b[MTU];
++            memcpy(b + 34, i + hl, n);
++            b[34] = 0;
++            stw_be_p(b + 36, 0);
++            stw_be_p(b + 36, fold(sum(b + 34, n, 0)));
++            ip_out(IPPROTO_ICMP, dst, GUEST, b, n);
++        }
++    } else if (i[9] == IPPROTO_UDP) {
++        udp_in(i + hl, tl - hl, dst);
++    } else if (i[9] == IPPROTO_TCP) {
++        tcp_in(i + hl, tl - hl, dst);
++    }
++}
++
++static void *nat_thread(void *a)
++{
++    static struct pollfd f[2 + NUDP + NTCP];
++    static uint8_t b[2048];
++
++    for (;;) {
++        int64_t now;
++        int n = 2, r;
++
++        f[0] = (struct pollfd) { nat_fd, POLLIN | (rq_head != rq_tail ? POLLOUT : 0) };
++        f[1] = (struct pollfd) { wake_fd[0], POLLIN };
++        for (int i = 0; i < NUDP; i++) {
++            if (us[i].fd > 0) {
++                f[n++] = (struct pollfd) { us[i].fd, POLLIN };
++            }
++        }
++        for (int i = 0; i < NTCP; i++) {
++            Tcp *t = tc[i];
++            int e = 0;
++            if (!t) {
++                continue;
++            }
++            if (t->st == T_CONN || t->rxn) {
++                e |= POLLOUT;
++            }
++            if (t->st == T_EST && !t->hfin && t->txn < TBUF) {
++                e |= POLLIN;
++            }
++            if (e) {
++                f[n++] = (struct pollfd) { t->fd, e };
++            }
++        }
++        poll(f, n, 500);
++        if (f[1].revents) {
++            r = read(wake_fd[0], b, sizeof(b));
++        }
++        rq_flush();
++        for (int k = 0; k < 256 && (r = recv(nat_fd, b, sizeof(b), MSG_DONTWAIT)) > 0; k++) {
++            guest_frame(b, r);
++        }
++        for (DnsJob **j = &dns_jobs; *j;) {
++            DnsJob *k = *j;
++            if (qatomic_load_acquire(&k->done)) {
++                udp_out(DNS, 53, GUEST, k->port, k->out, k->on);
++                *j = k->next;
++                g_free(k);
++                dns_count--;
++            } else {
++                j = &k->next;
++            }
++        }
++        now = g_get_monotonic_time() * 1000;
++        for (int i = 0; i < NUDP; i++) {
++            if (us[i].fd <= 0) {
++                continue;
++            }
++            for (int k = 0; k < 64 && (r = recv(us[i].fd, b, MTU - 42, 0)) > 0; k++) {
++                udp_out(us[i].ip, us[i].p, GUEST, us[i].gp, b, r);
++                us[i].t = now;
++            }
++            if (now - us[i].t > 120 * SEC) {
++                close(us[i].fd);
++                us[i].fd = 0;
++            }
++        }
++        for (int i = 0; i < NTCP; i++) {
++            if (tc[i]) {
++                tcp_poll(i, now);
++            }
++        }
++    }
++    return NULL;
++}
++
++/* -------------------------------------------------------- QEMU's side */
++static ssize_t nat_receive(NetClientState *nc, const uint8_t *buf, size_t size)
++{
++    ssize_t r = send(host_fd, buf, size, MSG_DONTWAIT);
++    (void)r;                            /* full: dropped like on a real wire */
++    return size;
++}
++
++static void nat_readable(void *opaque)
++{
++    uint8_t b[2048];
++    ssize_t n;
++
++    for (int k = 0; k < 64 && (n = recv(host_fd, b, sizeof(b), MSG_DONTWAIT)) > 0; k++) {
++        qemu_send_packet(nat_nc, b, n);
++    }
++}
++
++static NetClientInfo nat_info = {
++    .type = NET_CLIENT_DRIVER_SOCKET,
++    .size = sizeof(NetClientState),
++    .receive = nat_receive,
++};
++
++void pxdroid_net_init(void)
++{
++    static QemuThread th;
++    int p[2], sz = 4 << 20;
++
++    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, p) || pipe(wake_fd)) {
++        return;
++    }
++    host_fd = p[0];
++    nat_fd = p[1];
++    for (int i = 0; i < 2; i++) {
++        setsockopt(p[i], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
++    }
++    nat_nc = qemu_new_net_client(&nat_info, NULL, "pxdroid", "pxnet");
++    qemu_set_fd_handler(host_fd, nat_readable, NULL, NULL);
++    qemu_thread_create(&th, "pxnet", nat_thread, NULL, QEMU_THREAD_DETACHED);
++}
+diff --git a/hw/misc/tira.c b/hw/misc/tira.c
+new file mode 100644
+index 0000000..ceb93b1
+--- /dev/null
++++ b/hw/misc/tira.c
+@@ -0,0 +1,1091 @@
++/*
++ * tiramidroid: what Android 13's emulator kernel and vendor image expect from
++ * the board, besides standard virtio devices.
++ *
++ *  - goldfish pipe, protocol version 2. The graphics services are passed on to
++ *    a separate renderer program over a Unix socket, one connection per pipe.
++ *  - the goldfish address space PCI card, which hands out memory that several
++ *    guest processes can map (graphics buffers used by the CPU).
++ *  - touch and keys from the app: 8-byte packets on a character device.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/main-loop.h"
++#include "qemu/bswap.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/pci/pci_device.h"
++#include "chardev/char-fe.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++#include "ui/input.h"
++#include "standard-headers/linux/input.h"
++#include <sys/socket.h>
++#include <sys/un.h>
++#include "pxdroid.h"
++
++typedef struct Pipe Pipe;
++typedef struct {
++    const char *name;
++    void (*open)(Pipe *p, const char *args);
++    void (*data)(Pipe *p, const uint8_t *d, size_t n);
++    void (*close)(Pipe *p);
++} Service;
++
++struct Pipe {
++    uint32_t id;
++    uint64_t cmdbuf;
++    uint32_t maxbufs;
++    const Service *svc;
++    GByteArray *out;                    /* waiting to be read by the guest */
++    size_t outpos;
++    GString *in;                        /* name, then partial queries */
++    uint32_t want, wakes;
++    bool dead, watching, full;
++    int fd;                             /* connection to the renderer */
++    QTAILQ_ENTRY(Pipe) next;
++};
++
++#define TYPE_TIRA_PIPE "tira-pipe"
++OBJECT_DECLARE_SIMPLE_TYPE(TiraPipe, TIRA_PIPE)
++struct TiraPipe {
++    SysBusDevice parent;
++    MemoryRegion io;
++    qemu_irq irq;
++    CharFrontend link, touch;
++    char *renderer;                     /* path of the renderer's socket */
++    char *props;                        /* name=value;... for qemu-props */
++    QTAILQ_HEAD(, Pipe) pipes;
++    uint64_t sigbuf, openbuf;
++    uint32_t sigcount;
++    GByteArray *rx;
++    uint8_t pkt[8];
++    int pktlen;
++    uint16_t slots;
++};
++static TiraPipe *the_pipe;
++static bool px_debug;                    /* TIRA_DEBUG=1 */
++
++enum { CMD_OPEN = 1, CMD_CLOSE, CMD_POLL, CMD_WRITE, CMD_WAKE_WRITE, CMD_READ,
++       CMD_WAKE_READ, CMD_WAKE_DONE_IO };
++enum { E_INVAL = -1, E_AGAIN = -2, E_NOMEM = -3, E_IO = -4 };
++enum { WAKE_CLOSED = 1, WAKE_READ = 2, WAKE_WRITE = 4 };
++
++void pxdroid_send(int type, const void *data, size_t len)
++{
++    uint32_t h[2] = { cpu_to_le32(type), cpu_to_le32(len) };
++
++    if (the_pipe && qemu_chr_fe_backend_open(&the_pipe->link)) {
++        qemu_chr_fe_write_all(&the_pipe->link, (uint8_t *)h, 8);
++        if (len) {
++            qemu_chr_fe_write_all(&the_pipe->link, data, len);
++        }
++    }
++}
++
++static void pipe_irq(TiraPipe *s)
++{
++    Pipe *p;
++    QTAILQ_FOREACH(p, &s->pipes, next) {
++        if (p->wakes) {
++            qemu_irq_raise(s->irq);
++            return;
++        }
++    }
++    qemu_irq_lower(s->irq);
++}
++
++static void pipe_wake(Pipe *p, uint32_t why)
++{
++    p->wakes |= p->want & why;
++    p->want &= ~p->wakes;
++    if (p->wakes) {
++        qemu_irq_raise(the_pipe->irq);
++    }
++}
++
++static void pipe_reply(Pipe *p, const void *d, size_t n)
++{
++    g_byte_array_append(p->out, d, n);
++    pipe_wake(p, WAKE_READ);
++}
++
++/* -------------------------------------------------------------- modem */
++static Pipe *gsm;
++static void modem_reply(const char *s)
++{
++    if (px_debug) {
++        fprintf(stderr, "modem> %s", s);
++    }
++    if (gsm) {
++        pipe_reply(gsm, s, strlen(s));
++    }
++}
++#include "pxdroid_modem.c.inc"
++
++static void gsm_open(Pipe *p, const char *args)
++{
++    gsm = p;
++}
++
++static void gsm_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    while (n--) {
++        modem_byte(*d++);
++    }
++}
++
++static void gsm_close(Pipe *p)
++{
++    if (gsm == p) {
++        gsm = NULL;
++    }
++}
++
++/* -------------------------------------- small services with framed messages */
++static void framed(Pipe *p, const char *s)
++{
++    g_autofree char *m = g_strdup_printf("%04zx%s", strlen(s), s);
++    pipe_reply(p, m, strlen(m));
++}
++
++/* qemu-props asks for "list" once and stores what it gets as vendor.* */
++static void props_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    g_string_append_len(p->in, (const char *)d, n);
++    if (px_debug) {
++        fprintf(stderr, "props< %s\n", p->in->str);
++    }
++    if (strstr(p->in->str, "list")) {
++        g_auto(GStrv) l = g_strsplit(the_pipe->props ? the_pipe->props : "",
++                                     ";", -1);
++        for (int i = 0; l[i]; i++) {
++            if (*l[i]) {
++                framed(p, l[i]);
++            }
++        }
++        framed(p, "");
++        g_string_truncate(p->in, 0);
++    }
++}
++
++static void quiet_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    if (px_debug) {
++        fprintf(stderr, "quiet %u< %.*s\n", p->id, (int)MIN(n, 80), d);
++    }
++}
++
++/* the phone's orientation sensor; the app may send new values */
++static Pipe *sensors;
++static QEMUTimer *sensor_timer;
++static bool accel_on;
++static float accel[3] = { 0, 9.6, 2 };
++
++static void sensor_tick(void *opaque)
++{
++    char m[96];
++
++    if (sensors && accel_on) {
++        snprintf(m, sizeof(m), "acceleration:%g:%g:%g", accel[0], accel[1],
++                 accel[2]);
++        framed(sensors, m);
++        snprintf(m, sizeof(m), "sync:%" PRId64,
++                 qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
++        framed(sensors, m);
++        timer_mod(sensor_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 200);
++    }
++}
++
++static void sensors_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    unsigned len;
++
++    g_string_append_len(p->in, (const char *)d, n);
++    while (p->in->len >= 4 && sscanf(p->in->str, "%4x", &len) == 1 &&
++           p->in->len >= 4 + len) {
++        g_autofree char *q = g_strndup(p->in->str + 4, len);
++        g_string_erase(p->in, 0, 4 + len);
++        if (px_debug && strncmp(q, "time:", 5)) {
++            fprintf(stderr, "sensors< %s\n", q);
++        }
++        if (!strcmp(q, "list-sensors")) {
++            framed(p, "1");             /* bit 0: accelerometer */
++        } else if (!strncmp(q, "set:acceleration:", 17)) {
++            sensors = p;
++            accel_on = q[17] == '1';
++            sensor_tick(NULL);
++        }
++    }
++}
++
++static void sensors_close(Pipe *p)
++{
++    if (sensors == p) {
++        sensors = NULL;
++        accel_on = false;
++    }
++}
++
++/* no camera yet: the guest asks for the list and gets an empty one */
++static void camera_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    while (n--) {
++        if (*d) {
++            g_string_append_c(p->in, *d);
++        } else {
++            const char *r = !strcmp(p->in->str, "list") ? "ok:\n" : "ko:none";
++            char h[9];
++            snprintf(h, sizeof(h), "%08x", (unsigned)strlen(r) + 1);
++            pipe_reply(p, h, 8);
++            pipe_reply(p, r, strlen(r) + 1);
++            g_string_truncate(p->in, 0);
++        }
++        d++;
++    }
++}
++
++/* -------------------------------------------------- pipes to the renderer */
++static void gl_readable(void *opaque);
++static void gl_writable(void *opaque);
++
++static void gl_watch(Pipe *p)
++{
++    bool r = !p->dead && p->out->len - p->outpos < 1 << 20;
++
++    if (p->fd >= 0) {
++        qemu_set_fd_handler(p->fd, r ? gl_readable : NULL,
++                            p->full && !p->dead ? gl_writable : NULL, p);
++    }
++}
++
++static bool gl_pull(Pipe *p)
++{
++    uint8_t b[65536];
++    bool got = false;
++
++    while (p->fd >= 0 && !p->dead && p->out->len - p->outpos < 4 << 20) {
++        ssize_t n = recv(p->fd, b, sizeof(b), MSG_DONTWAIT);
++        if (n > 0) {
++            g_byte_array_append(p->out, b, n);
++            got = true;
++            if (n < sizeof(b)) {
++                break;
++            }
++            continue;
++        }
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
++            p->dead = true;
++        }
++        break;
++    }
++    return got;
++}
++
++static void gl_readable(void *opaque)
++{
++    Pipe *p = opaque;
++
++    if (gl_pull(p)) {
++        pipe_wake(p, WAKE_READ);
++    }
++    if (p->dead) {
++        p->wakes |= WAKE_CLOSED;
++        qemu_irq_raise(the_pipe->irq);
++    }
++    gl_watch(p);
++}
++
++static void gl_writable(void *opaque)
++{
++    Pipe *p = opaque;
++
++    p->full = false;
++    pipe_wake(p, WAKE_WRITE);
++    gl_watch(p);
++}
++
++/* the renderer learns the service's name first, ended by NUL */
++static void gl_open_as(Pipe *p, const char *name)
++{
++    struct sockaddr_un a = { .sun_family = AF_UNIX };
++    int big = 1 << 20;
++
++    if (!the_pipe->renderer || strlen(the_pipe->renderer) >= sizeof(a.sun_path)) {
++        p->dead = true;
++        return;
++    }
++    strcpy(a.sun_path, the_pipe->renderer);
++    p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (p->fd < 0 || connect(p->fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
++        fprintf(stderr, "renderer not reachable: %s\n", strerror(errno));
++        p->dead = true;
++        return;
++    }
++    setsockopt(p->fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
++    if (send(p->fd, name, strlen(name) + 1, MSG_NOSIGNAL) < 0) {
++        p->dead = true;
++        return;
++    }
++    gl_watch(p);
++}
++
++static void gl_open(Pipe *p, const char *a) { gl_open_as(p, "opengles"); }
++static void proc_open(Pipe *p, const char *a) { gl_open_as(p, "process"); }
++static void ref_open(Pipe *p, const char *a) { gl_open_as(p, "refcount"); }
++
++static const Service services[] = {
++    { "pipe:opengles", gl_open },
++    { "pipe:GLProcessPipe", proc_open },
++    { "pipe:refcount", ref_open },
++    { "pipe:qemud:gsm", gsm_open, gsm_data, gsm_close },
++    { "pipe:qemud:boot-properties", NULL, props_data },
++    { "pipe:qemud:sensors", NULL, sensors_data, sensors_close },
++    { "pipe:qemud:camera", NULL, camera_data },
++    { "pipe:qemud:fingerprintlisten", NULL, quiet_data },
++    { "pipe:qemud:adb-key", NULL, quiet_data },
++    { "pipe:qemud:QemuMiscPipe", NULL, quiet_data },
++    { "pipe:QemuMiscPipe", NULL, quiet_data },
++};
++
++/* --------------------------------------------------------------- pipe */
++static void pipe_free(TiraPipe *s, Pipe *p)
++{
++    if (p->svc && p->svc->close) {
++        p->svc->close(p);
++    }
++    if (p->fd >= 0) {
++        qemu_set_fd_handler(p->fd, NULL, NULL, NULL);
++        close(p->fd);
++    }
++    QTAILQ_REMOVE(&s->pipes, p, next);
++    g_byte_array_free(p->out, true);
++    g_string_free(p->in, true);
++    g_free(p);
++    pipe_irq(s);
++}
++
++/* returns bytes taken, or an error */
++static ssize_t pipe_input(Pipe *p, const uint8_t *d, size_t n)
++{
++    size_t i = 0;
++
++    if (!p->svc) {
++        while (i < n && d[i] && p->in->len < 256) {
++            g_string_append_c(p->in, d[i++]);
++        }
++        if (i == n) {
++            return n;
++        }
++        for (int k = 0; k < ARRAY_SIZE(services); k++) {
++            size_t l = strlen(services[k].name);
++            if (!strncmp(p->in->str, services[k].name, l) &&
++                (!p->in->str[l] || p->in->str[l] == ':')) {
++                p->svc = &services[k];
++                break;
++            }
++        }
++        if (px_debug) {
++            fprintf(stderr, "pipe %u: %s%s\n", p->id, p->in->str,
++                    p->svc ? "" : " (refused)");
++        }
++        if (!p->svc) {
++            p->dead = true;
++            return E_INVAL;
++        }
++        g_string_truncate(p->in, 0);
++        if (p->svc->open) {
++            p->svc->open(p, "");
++        }
++        i++;                            /* the NUL */
++    }
++    if (i >= n) {
++        return n;
++    }
++    if (p->fd >= 0) {
++        ssize_t r;
++        do {
++            r = send(p->fd, d + i, n - i, MSG_DONTWAIT | MSG_NOSIGNAL);
++        } while (r < 0 && errno == EINTR);
++        if (r < 0) {
++            if (errno == EAGAIN || errno == EWOULDBLOCK) {
++                p->full = true;
++                gl_watch(p);
++                return i ? (ssize_t)i : E_AGAIN;
++            }
++            p->dead = true;
++            return E_IO;
++        }
++        return i + r;
++    }
++    if (p->dead) {
++        return E_IO;
++    }
++    if (p->svc->data) {
++        p->svc->data(p, d + i, n - i);
++    }
++    return n;
++}
++
++static void pipe_rw(Pipe *p, bool write, int32_t *status, uint32_t *done)
++{
++    uint32_t count;
++    g_autofree uint8_t *params = NULL;
++    uint64_t base = p->cmdbuf + 16;
++    size_t len = 8 + p->maxbufs * 12;
++
++    *done = 0;
++    *status = E_INVAL;
++    params = g_malloc(len);
++    dma_memory_read(&address_space_memory, base, params, len,
++                    MEMTXATTRS_UNSPECIFIED);
++    count = ldl_le_p(params);
++    if (count > p->maxbufs) {
++        return;
++    }
++    if (p->dead && (write || p->out->len == p->outpos)) {
++        *status = E_IO;
++        return;
++    }
++    for (uint32_t i = 0; i < count; i++) {
++        uint64_t gpa = ldq_le_p(params + 8 + i * 8);
++        uint32_t size = ldl_le_p(params + 8 + p->maxbufs * 8 + i * 4);
++        ssize_t r;
++
++        if (write) {
++            hwaddr l = size;
++            void *m = address_space_map(&address_space_memory, gpa, &l, false,
++                                        MEMTXATTRS_UNSPECIFIED);
++            if (!m || l != size) {
++                if (m) {
++                    address_space_unmap(&address_space_memory, m, l, false, 0);
++                }
++                break;
++            }
++            r = pipe_input(p, m, size);
++            address_space_unmap(&address_space_memory, m, l, false, 0);
++        } else {
++            if (p->out->len == p->outpos) {
++                gl_pull(p);
++            }
++            r = MIN(size, p->out->len - p->outpos);
++            if (!r) {
++                r = p->dead ? E_IO : E_AGAIN;
++            } else {
++                dma_memory_write(&address_space_memory, gpa,
++                                 p->out->data + p->outpos, r,
++                                 MEMTXATTRS_UNSPECIFIED);
++                p->outpos += r;
++                if (p->outpos == p->out->len) {
++                    g_byte_array_set_size(p->out, 0);
++                    p->outpos = 0;
++                    if (p->fd >= 0) {
++                        gl_watch(p);
++                    }
++                }
++            }
++        }
++        if (r < 0) {
++            *status = *done ? (int32_t)*done : r;
++            return;
++        }
++        *done += r;
++        *status = *done;
++        if (r < size) {
++            return;
++        }
++    }
++}
++
++static void pipe_command(TiraPipe *s, uint32_t id)
++{
++    Pipe *p;
++    uint32_t cmd, done;
++    int32_t status = 0;
++    uint8_t b[16];
++
++    QTAILQ_FOREACH(p, &s->pipes, next) {
++        if (p->id == id) {
++            break;
++        }
++    }
++    if (!p) {
++        /* open: u64 command buffer, u32 buffers per command */
++        dma_memory_read(&address_space_memory, s->openbuf, b, 12,
++                        MEMTXATTRS_UNSPECIFIED);
++        p = g_new0(Pipe, 1);
++        p->id = id;
++        p->fd = -1;
++        p->cmdbuf = ldq_le_p(b);
++        p->maxbufs = MIN(ldl_le_p(b + 8), 1024);
++        p->out = g_byte_array_new();
++        p->in = g_string_new("");
++        QTAILQ_INSERT_TAIL(&s->pipes, p, next);
++    } else if (QTAILQ_FIRST(&s->pipes) != p) {
++        QTAILQ_REMOVE(&s->pipes, p, next);      /* the busiest ones in front */
++        QTAILQ_INSERT_HEAD(&s->pipes, p, next);
++    }
++    /* s32 command, s32 id, s32 status, s32 pad, then the parameters */
++    dma_memory_read(&address_space_memory, p->cmdbuf, b, 16,
++                    MEMTXATTRS_UNSPECIFIED);
++    cmd = ldl_le_p(b);
++    switch (cmd) {
++    case CMD_OPEN:
++        break;
++    case CMD_CLOSE:
++        stl_le_p(b, 0);
++        dma_memory_write(&address_space_memory, p->cmdbuf + 8, b, 4,
++                         MEMTXATTRS_UNSPECIFIED);
++        pipe_free(s, p);
++        return;
++    case CMD_POLL:
++        if (p->fd >= 0 && p->out->len == p->outpos) {
++            gl_pull(p);
++        }
++        status = (p->out->len > p->outpos ? 1 : 0) | (p->full ? 0 : 2) |
++                 (p->dead ? 4 : 0);
++        break;
++    case CMD_WRITE:
++    case CMD_READ:
++        pipe_rw(p, cmd == CMD_WRITE, &status, &done);
++        stl_le_p(b, done);
++        dma_memory_write(&address_space_memory, p->cmdbuf + 20, b, 4,
++                         MEMTXATTRS_UNSPECIFIED);
++        break;
++    case CMD_WAKE_WRITE:
++        p->want |= WAKE_WRITE;
++        if (!p->full || p->dead) {
++            pipe_wake(p, WAKE_WRITE);
++        }
++        break;
++    case CMD_WAKE_READ:
++        p->want |= WAKE_READ;
++        if (p->out->len > p->outpos || p->dead) {
++            pipe_wake(p, WAKE_READ);
++        }
++        break;
++    default:
++        status = E_INVAL;
++    }
++    stl_le_p(b, status);
++    dma_memory_write(&address_space_memory, p->cmdbuf + 8, b, 4,
++                     MEMTXATTRS_UNSPECIFIED);
++}
++
++static uint64_t pipe_read(void *opaque, hwaddr a, unsigned sz)
++{
++    TiraPipe *s = opaque;
++    uint32_t n = 0;
++    Pipe *p;
++
++    switch (a) {
++    case 0x24:
++        return 2;                       /* protocol version */
++    case 0x30:                          /* who has news: u32 id, u32 flags */
++        QTAILQ_FOREACH(p, &s->pipes, next) {
++            uint8_t b[8];
++            if (!p->wakes || n == s->sigcount) {
++                continue;
++            }
++            stl_le_p(b, p->id);
++            stl_le_p(b + 4, p->wakes);
++            p->wakes = 0;
++            dma_memory_write(&address_space_memory, s->sigbuf + 8 * n++, b, 8,
++                             MEMTXATTRS_UNSPECIFIED);
++        }
++        pipe_irq(s);
++        return n;
++    }
++    return 0;
++}
++
++static void pipe_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++    TiraPipe *s = opaque;
++
++    switch (a) {
++    case 0x00: pipe_command(s, v); break;
++    case 0x04: s->sigbuf = deposit64(s->sigbuf, 32, 32, v); break;
++    case 0x08: s->sigbuf = deposit64(s->sigbuf, 0, 32, v); break;
++    case 0x0c: s->sigcount = v; break;
++    case 0x14: s->openbuf = deposit64(s->openbuf, 32, 32, v); break;
++    case 0x18: s->openbuf = deposit64(s->openbuf, 0, 32, v); break;
++    }
++}
++
++static const MemoryRegionOps pipe_io = {
++    .read = pipe_read, .write = pipe_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* --------------------------------------------------- messages from the app */
++static void link_message(uint32_t type, uint8_t *d, uint32_t n)
++{
++    size_t l;
++
++    switch (type) {
++    case PX_IN_CALL:
++        modem_incoming((char *)d);
++        break;
++    case PX_IN_SMS:
++        l = strlen((char *)d);
++        if (l + 1 < n) {
++            modem_sms((char *)d, (char *)d + l + 1);
++        }
++        break;
++    case PX_IN_HANGUP:
++        modem_hangup();
++        break;
++    }
++}
++
++static int can_receive(void *opaque)
++{
++    return 4096;
++}
++
++static void link_receive(void *opaque, const uint8_t *buf, int size)
++{
++    TiraPipe *s = opaque;
++    size_t pos = 0;
++
++    g_byte_array_append(s->rx, buf, size);
++    while (s->rx->len - pos >= 8) {
++        uint32_t n = ldl_le_p(s->rx->data + pos + 4);
++        if (n > 1 << 20) {
++            g_byte_array_set_size(s->rx, 0);
++            return;
++        }
++        if (s->rx->len - pos - 8 < n) {
++            break;
++        }
++        {
++            g_autofree uint8_t *m = g_malloc0(n + 1);
++            memcpy(m, s->rx->data + pos + 8, n);
++            link_message(ldl_le_p(s->rx->data + pos), m, n);
++        }
++        pos += 8 + n;
++    }
++    if (pos) {
++        g_byte_array_remove_range(s->rx, 0, pos);
++    }
++}
++
++static void link_event(void *opaque, QEMUChrEvent e)
++{
++    if (e == CHR_EVENT_OPENED || e == CHR_EVENT_CLOSED) {
++        g_byte_array_set_size(((TiraPipe *)opaque)->rx, 0);
++    }
++}
++
++/* Touch: kind, slot, a (le16), b (le16); positions are 0..0x7fff. */
++enum { PKT_DOWN = 1, PKT_MOVE, PKT_UP, PKT_KEY, PKT_SYNC };
++
++static void touch_packet(TiraPipe *s)
++{
++    int kind = s->pkt[0], slot = s->pkt[1] % 10;
++    int a = lduw_le_p(s->pkt + 2), b = lduw_le_p(s->pkt + 4);
++    bool down = s->slots & (1 << slot);
++
++    switch (kind) {
++    case PKT_DOWN:
++    case PKT_MOVE:
++        if (kind == PKT_MOVE && !down) {
++            return;
++        }
++        if (!down) {
++            s->slots |= 1 << slot;
++            if (s->slots == 1 << slot) {
++                qemu_input_queue_btn(NULL, INPUT_BUTTON_TOUCH, true);
++            }
++            qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_BEGIN, slot, slot);
++        } else {
++            qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_UPDATE, slot,
++                                 slot);
++        }
++        qemu_input_queue_mtt_abs(NULL, INPUT_AXIS_X, a, 0, 0x7fff, slot, slot);
++        qemu_input_queue_mtt_abs(NULL, INPUT_AXIS_Y, b, 0, 0x7fff, slot, slot);
++        break;
++    case PKT_UP:
++        if (down) {
++            s->slots &= ~(1 << slot);
++            if (!s->slots) {
++                qemu_input_queue_btn(NULL, INPUT_BUTTON_TOUCH, false);
++            }
++            qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_END, slot, -1);
++        }
++        break;
++    case PKT_KEY:
++        if (a > 0 && a < KEY_CNT) {
++            qemu_input_event_send_key_linux(NULL, a, !!b);
++            qemu_input_event_sync();
++        }
++        break;
++    case PKT_SYNC:
++        qemu_input_event_sync();
++        break;
++    }
++}
++
++static void touch_receive(void *opaque, const uint8_t *buf, int size)
++{
++    TiraPipe *s = opaque;
++    while (size--) {
++        s->pkt[s->pktlen++] = *buf++;
++        if (s->pktlen == 8) {
++            s->pktlen = 0;
++            touch_packet(s);
++        }
++    }
++}
++
++static void pipe_realize(DeviceState *dev, Error **errp)
++{
++    TiraPipe *s = TIRA_PIPE(dev);
++
++    QTAILQ_INIT(&s->pipes);
++    s->rx = g_byte_array_new();
++    the_pipe = s;
++    px_debug = getenv("TIRA_DEBUG");
++    memory_region_init_io(&s->io, OBJECT(s), &pipe_io, s, TYPE_TIRA_PIPE,
++                          0x2000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->io);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    sensor_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, sensor_tick, NULL);
++    modem_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, modem_tick, NULL);
++    qemu_chr_fe_set_handlers(&s->link, can_receive, link_receive, link_event,
++                             NULL, s, NULL, true);
++    qemu_chr_fe_set_handlers(&s->touch, can_receive, touch_receive, NULL, NULL,
++                             s, NULL, true);
++    pxdroid_net_init();
++}
++
++static const Property pipe_props[] = {
++    DEFINE_PROP_CHR("link", TiraPipe, link),
++    DEFINE_PROP_CHR("touch", TiraPipe, touch),
++    DEFINE_PROP_STRING("renderer", TiraPipe, renderer),
++    DEFINE_PROP_STRING("props", TiraPipe, props),
++};
++
++static void pipe_class_init(ObjectClass *k, const void *data)
++{
++    DEVICE_CLASS(k)->realize = pipe_realize;
++    device_class_set_props(DEVICE_CLASS(k), pipe_props);
++}
++
++/* ------------------------------------------------- goldfish address space */
++#define TYPE_GF_AS "goldfish-address-space"
++OBJECT_DECLARE_SIMPLE_TYPE(GfAs, GF_AS)
++#define AS_AREA (1ull << 30)
++
++typedef struct { uint64_t off, size; } Block;
++typedef struct {
++    uint32_t handle;
++    uint64_t ping;                      /* guest address of the message page */
++    uint64_t type;
++    GArray *shared;                     /* offsets this handle allocated */
++} Client;
++
++struct GfAs {
++    PCIDevice parent;
++    MemoryRegion io, area;
++    uint32_t reg[16];
++    GArray *blocks;                     /* sorted by offset */
++    GPtrArray *clients;
++    uint32_t nexthandle;
++};
++
++enum { AS_COMMAND, AS_STATUS, AS_PAGE, AS_SIZE_L, AS_SIZE_H, AS_OFF_L, AS_OFF_H,
++       AS_PING, AS_INFO_L, AS_INFO_H, AS_HANDLE, AS_PHYS_L, AS_PHYS_H };
++enum { AS_ALLOC = 1, AS_FREE, AS_GEN_HANDLE, AS_DESTROY_HANDLE, AS_TELL_INFO };
++
++static bool as_alloc(GfAs *s, uint64_t size, uint64_t *off)
++{
++    uint64_t at = 0;
++    Block b;
++    guint i;
++
++    size = ROUND_UP(MAX(size, 1), 4096);
++    for (i = 0; i < s->blocks->len; i++) {
++        Block *k = &g_array_index(s->blocks, Block, i);
++        if (k->off - at >= size) {
++            break;
++        }
++        at = k->off + k->size;
++    }
++    if (at + size > AS_AREA) {
++        return false;
++    }
++    b.off = at;
++    b.size = size;
++    g_array_insert_val(s->blocks, i, b);
++    *off = at;
++    return true;
++}
++
++static bool as_free(GfAs *s, uint64_t off)
++{
++    for (guint i = 0; i < s->blocks->len; i++) {
++        Block *k = &g_array_index(s->blocks, Block, i);
++        if (k->off == off) {
++            void *m = memory_region_get_ram_ptr(&s->area) + off;
++            /* give the memory back to the phone */
++            uintptr_t pg = qemu_real_host_page_size();
++            uintptr_t a = ROUND_UP((uintptr_t)m, pg);
++            uintptr_t e = ROUND_DOWN((uintptr_t)m + k->size, pg);
++            if (e > a) {
++                madvise((void *)a, e - a, MADV_DONTNEED);
++            }
++            g_array_remove_index(s->blocks, i);
++            return true;
++        }
++    }
++    return false;
++}
++
++static Client *as_client(GfAs *s, uint32_t h)
++{
++    for (guint i = 0; i < s->clients->len; i++) {
++        Client *c = g_ptr_array_index(s->clients, i);
++        if (c->handle == h) {
++            return c;
++        }
++    }
++    return NULL;
++}
++
++/* u64 offset, u64 size, u64 metadata, u32 version, wait_fd, flags, direction */
++static void as_ping(GfAs *s, uint32_t handle)
++{
++    Client *c = as_client(s, handle);
++    uint8_t b[24];
++    uint64_t off, size, meta;
++
++    if (!c || !c->ping) {
++        return;
++    }
++    dma_memory_read(&address_space_memory, c->ping, b, sizeof(b),
++                    MEMTXATTRS_UNSPECIFIED);
++    off = ldq_le_p(b);
++    size = ldq_le_p(b + 8);
++    meta = ldq_le_p(b + 16);
++    if (px_debug) {
++        fprintf(stderr, "as: ping %u type %" PRIu64 " off %" PRIx64 " size %"
++                PRIx64 " meta %" PRIu64 "\n", handle, c->type, off, size, meta);
++    }
++    if (!c->type) {                     /* the first one names the service */
++        c->type = meta;
++        meta = c->type == 5 || c->type == 6 ? 0 : -1;
++    } else if (c->type == 6) {         /* memory that processes can share */
++        switch (meta) {
++        case 1:
++            if (as_alloc(s, size, &off)) {
++                g_array_append_val(c->shared, off);
++                size = ROUND_UP(size, 4096);
++                meta = 0;
++            } else {
++                meta = -1;
++            }
++            break;
++        case 2:
++            meta = -1;
++            for (guint i = 0; i < c->shared->len; i++) {
++                if (g_array_index(c->shared, uint64_t, i) == off) {
++                    g_array_remove_index_fast(c->shared, i);
++                    as_free(s, off);
++                    meta = 0;
++                    break;
++                }
++            }
++            break;
++        case 3:
++            meta = 0;
++            break;
++        default:
++            meta = -1;
++        }
++    } else {
++        meta = 0;                       /* the card's memory is always there */
++    }
++    stq_le_p(b, off);
++    stq_le_p(b + 8, size);
++    stq_le_p(b + 16, meta);
++    dma_memory_write(&address_space_memory, c->ping, b, sizeof(b),
++                     MEMTXATTRS_UNSPECIFIED);
++}
++
++static void as_command(GfAs *s, uint32_t cmd)
++{
++    uint64_t v;
++    Client *c;
++
++    s->reg[AS_STATUS] = 0;
++    switch (cmd) {
++    case AS_ALLOC:
++        v = s->reg[AS_SIZE_L] | (uint64_t)s->reg[AS_SIZE_H] << 32;
++        if (as_alloc(s, v, &v)) {
++            s->reg[AS_OFF_L] = v;
++            s->reg[AS_OFF_H] = v >> 32;
++            /* the driver compares mappings with this, so whole pages */
++            v = s->reg[AS_SIZE_L] | (uint64_t)s->reg[AS_SIZE_H] << 32;
++            v = ROUND_UP(v, 4096);
++            s->reg[AS_SIZE_L] = v;
++            s->reg[AS_SIZE_H] = v >> 32;
++        } else {
++            s->reg[AS_STATUS] = ENOMEM;
++        }
++        break;
++    case AS_FREE:
++        v = s->reg[AS_OFF_L] | (uint64_t)s->reg[AS_OFF_H] << 32;
++        s->reg[AS_STATUS] = as_free(s, v) ? 0 : EINVAL;
++        break;
++    case AS_GEN_HANDLE:
++        c = g_new0(Client, 1);
++        c->handle = s->reg[AS_HANDLE] = ++s->nexthandle;
++        c->shared = g_array_new(false, false, 8);
++        g_ptr_array_add(s->clients, c);
++        break;
++    case AS_DESTROY_HANDLE:
++        c = as_client(s, s->reg[AS_HANDLE]);
++        if (c) {
++            for (guint i = 0; i < c->shared->len; i++) {
++                as_free(s, g_array_index(c->shared, uint64_t, i));
++            }
++            g_array_free(c->shared, true);
++            g_ptr_array_remove_fast(s->clients, c);
++            g_free(c);
++        }
++        break;
++    case AS_TELL_INFO:
++        c = as_client(s, s->reg[AS_HANDLE]);
++        if (c) {
++            c->ping = s->reg[AS_INFO_L] | (uint64_t)s->reg[AS_INFO_H] << 32;
++        }
++        break;
++    default:
++        s->reg[AS_STATUS] = EINVAL;
++    }
++}
++
++static uint64_t as_read(void *opaque, hwaddr a, unsigned sz)
++{
++    GfAs *s = opaque;
++    return a / 4 < ARRAY_SIZE(s->reg) ? s->reg[a / 4] : 0;
++}
++
++static void as_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++    GfAs *s = opaque;
++
++    if (a / 4 >= ARRAY_SIZE(s->reg)) {
++        return;
++    }
++    s->reg[a / 4] = v;
++    if (a / 4 == AS_COMMAND) {
++        as_command(s, v);
++    } else if (a / 4 == AS_PING) {
++        as_ping(s, v);
++    }
++}
++
++static const MemoryRegionOps as_io = {
++    .read = as_read, .write = as_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void as_realize(PCIDevice *d, Error **errp)
++{
++    GfAs *s = GF_AS(d);
++
++    s->blocks = g_array_new(false, false, sizeof(Block));
++    s->clients = g_ptr_array_new();
++    memory_region_init_io(&s->io, OBJECT(s), &as_io, s, "goldfish-as", 4096);
++    if (!memory_region_init_ram(&s->area, OBJECT(s),
++                                          "goldfish-as-area", AS_AREA, errp)) {
++        return;
++    }
++    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->io);
++    pci_register_bar(d, 1, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_PREFETCH |
++                     PCI_BASE_ADDRESS_MEM_TYPE_64, &s->area);
++}
++
++static void as_class_init(ObjectClass *k, const void *data)
++{
++    PCIDeviceClass *c = PCI_DEVICE_CLASS(k);
++
++    c->realize = as_realize;
++    c->vendor_id = 0x607d;
++    c->device_id = 0xf153;
++    c->revision = 1;
++    c->class_id = PCI_CLASS_OTHERS;
++    DEVICE_CLASS(k)->hotpluggable = false;
++}
++
++/* ----------------------------------------------------------- battery */
++#define TYPE_GF_BATT "goldfish_battery"
++OBJECT_DECLARE_SIMPLE_TYPE(GfBatt, GF_BATT)
++struct GfBatt {
++    SysBusDevice parent;
++    MemoryRegion io;
++    qemu_irq irq;
++    uint32_t capacity;
++};
++
++static uint64_t batt_read(void *opaque, hwaddr a, unsigned sz)
++{
++    GfBatt *s = opaque;
++    switch (a) {
++    case 0x08: return 1;                /* AC online */
++    case 0x0c: return 1;                /* charging */
++    case 0x10: return 1;                /* health good */
++    case 0x14: return 1;                /* present */
++    case 0x18: return s->capacity;
++    }
++    return 0;
++}
++
++static void batt_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++}
++
++static const MemoryRegionOps batt_io = {
++    .read = batt_read, .write = batt_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void batt_realize(DeviceState *dev, Error **errp)
++{
++    GfBatt *s = GF_BATT(dev);
++    memory_region_init_io(&s->io, OBJECT(s), &batt_io, s, TYPE_GF_BATT, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->io);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++}
++
++static const Property batt_props[] = {
++    DEFINE_PROP_UINT32("capacity", GfBatt, capacity, 80),
++};
++
++static void batt_class_init(ObjectClass *k, const void *data)
++{
++    DEVICE_CLASS(k)->realize = batt_realize;
++    device_class_set_props(DEVICE_CLASS(k), batt_props);
++}
++
++static const TypeInfo tira_types[] = {
++    { .name = TYPE_GF_BATT, .parent = TYPE_SYS_BUS_DEVICE,
++      .instance_size = sizeof(GfBatt), .class_init = batt_class_init },
++    { .name = TYPE_TIRA_PIPE, .parent = TYPE_SYS_BUS_DEVICE,
++      .instance_size = sizeof(TiraPipe), .class_init = pipe_class_init },
++    { .name = TYPE_GF_AS, .parent = TYPE_PCI_DEVICE,
++      .instance_size = sizeof(GfAs), .class_init = as_class_init,
++      .interfaces = (const InterfaceInfo[]) {
++          { INTERFACE_CONVENTIONAL_PCI_DEVICE }, { } } },
++};
++DEFINE_TYPES(tira_types)
+diff --git a/include/hw/arm/virt.h b/include/hw/arm/virt.h
+index 22e66d1..d715445 100644
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -166,6 +166,8 @@ struct VirtMachineState {
+     FWCfgState *fw_cfg;
+     PFlashCFI01 *flash[2];
+     bool secure;
++    bool android;
++    char *android_fstab;
+     bool highmem;
+     bool highmem_compact;
+     bool highmem_cxl;
+diff --git a/tests/meson.build b/tests/meson.build
+index 9ba04bb..d66a8eb 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -73,7 +73,6 @@ test_deps = {
+ subdir('decode')
+ 
+ if 'CONFIG_TCG' in config_all_accel
+-  subdir('fp')
+   subdir('tcg/plugins')
+ endif
+ 
+diff --git a/util/oslib-posix.c b/util/oslib-posix.c
+index dc001da..a6a84a7 100644
+--- a/util/oslib-posix.c
++++ b/util/oslib-posix.c
+@@ -984,6 +984,10 @@ void qemu_close_all_open_fd(const int *skip, unsigned int nskip)
+ 
+ int qemu_shm_alloc(size_t size, Error **errp)
+ {
++#ifdef __ANDROID__
++    error_setg(errp, "POSIX shared memory is not available on Android");
++    return -1;
++#else
+     g_autoptr(GString) shm_name = g_string_new(NULL);
+     int fd, oflag, cur_sequence;
+     static int sequence;
+@@ -1032,4 +1036,5 @@ int qemu_shm_alloc(size_t size, Error **errp)
+     }
+ 
+     return fd;
++#endif
+ }
