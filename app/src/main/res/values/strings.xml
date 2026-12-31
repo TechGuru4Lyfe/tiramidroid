@@ -10,7 +10,6 @@
     <string name="downloading">Downloading… %1$d%%</string>
     <string name="checking">Checking… %1$d%%</string>
     <string name="unpacking">Unpacking… %1$d%%</string>
-    <string name="starting">Starting. The first start takes several minutes, later ones less. Keep the app open.</string>
     <string name="failed">That did not work</string>
     <string name="no_space">At least %1$d GB of free space is needed.</string>
     <string name="no_gl">This phone\'s graphics driver lacks something the virtual phone needs.</string>
@@ -22,4 +21,25 @@
     <string name="k_up">Vol +</string>
     <string name="k_off">Turn off</string>
     <string name="close_ask">Turn off the virtual phone? What you did in it is kept, except perhaps the last few seconds.</string>
+    <string name="boot_title">Android 13 is starting</string>
+    <string name="boot_step">Step %1$d of %2$d · %3$s</string>
+    <string name="boot_before">Last time it took %1$s. Leaving the app pauses it.</string>
+    <string name="boot_first">The first start is the longest. Leaving the app pauses it.</string>
+    <string name="s_kernel">Kernel</string>
+    <string name="s_disks">Disks and basic services</string>
+    <string name="s_code">Compiling system code</string>
+    <string name="s_core">Core of Android</string>
+    <string name="s_apps">Scanning and preparing apps</string>
+    <string name="s_services">System services</string>
+    <string name="s_home">Home screen</string>
+    <string name="d_code">Long and silent on the first start, short later</string>
+    <string name="d_apps">%1$d prepared, now %2$s</string>
+    <string name="st_ok">Working. Last message %1$d s ago</string>
+    <string name="st_quiet">No message for %1$s, but the engine is busy</string>
+    <string name="st_stuck">Looks stuck: no message for %1$s and the engine is idle. Please share the log.</string>
+    <string name="st_cpu">Engine: %1$d%% processor (100%% = one core)</string>
+    <string name="st_restarts">Android crashed and restarted itself %1$d time(s)</string>
+    <string name="b_log">Details</string>
+    <string name="b_share">Share log</string>
+    <string name="b_peek">Show screen</string>
 </resources>

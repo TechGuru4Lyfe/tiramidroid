@@ -3,6 +3,7 @@ package io.github.techguru4lyfe.tiramidroid;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -10,7 +11,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
-import android.text.format.DateUtils;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -23,6 +23,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 import java.io.File;
@@ -198,29 +199,31 @@ public final class MainActivity extends Activity {
         if (availW <= 0 || availH <= 0) { DisplayMetrics m = getResources().getDisplayMetrics(); availW = m.widthPixels; availH = m.heightPixels - dp(100); }
         int w = 1080, h = Math.max(1280, Math.min(2560, (int) (1080L * availH / availW))) & ~7;
         int dpi = Math.max(240, Math.min(560, Math.round(getResources().getDisplayMetrics().densityDpi * 1080f / availW)));
-        LinearLayout wait = page();
-        TextView s = text(getString(R.string.starting), 15, dim), clock = text("0:00", 15, dim);
-        s.setGravity(Gravity.CENTER);
-        clock.setGravity(Gravity.CENTER);
-        wait.addView(s, line(ViewGroup.LayoutParams.WRAP_CONTENT, dp(10)));
-        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        bar.setIndeterminate(true);
-        bar.setIndeterminateTintList(ColorStateList.valueOf(accent));
-        wait.addView(bar, line(dp(24), dp(20)));
-        wait.addView(clock, line(ViewGroup.LayoutParams.WRAP_CONTENT, dp(4)));
-        wait.setBackgroundColor(bg);
         Engine e = new Engine(this, w, h, dpi);
         engine = e;
         e.pause(!resumed);
+        root.removeAllViews();
+        root.setBackgroundColor(bg);
+        BootPage page = new BootPage(this, ink, dim, accent, getPreferences(MODE_PRIVATE).getLong("boot", 0));
+        LinearLayout wait = new LinearLayout(this);
+        wait.setOrientation(LinearLayout.VERTICAL);
+        wait.setBackgroundColor(bg);
+        wait.setClickable(true);        // the hidden screen below must not feel these fingers
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        page.setPadding(dp(24), dp(24), dp(24), dp(12));
+        scroll.addView(page);
+        wait.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(wait);
         new Thread(() -> {
             try {
                 e.start(this);
-                runOnUiThread(() -> { if (engine == e) show(e, wait, clock); });
+                runOnUiThread(() -> { if (engine == e) show(e, wait, page); });
             } catch (Exception x) { runOnUiThread(() -> { if (engine == e) fail(String.valueOf(x.getMessage())); }); }
         }, "boot").start();
     }
 
-    private void show(Engine e, View wait, TextView clock) {
+    private void show(Engine e, LinearLayout wait, BootPage page) {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
         FrameLayout box = new FrameLayout(this);
@@ -237,19 +240,53 @@ public final class MainActivity extends Activity {
         keys.addView(off, cell());
         l.addView(keys, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
         root.addView(l, 0);
-        long t0 = System.currentTimeMillis();
+        LinearLayout tools = new LinearLayout(this);
+        TextView peek = pill(R.string.b_peek, card, ink, 14), details = pill(R.string.b_log, card, ink, 14), share = pill(R.string.b_share, card, ink, 14);
+        details.setOnClickListener(v -> page.toggleLog());
+        share.setOnClickListener(v -> share(e));
+        peek.setOnClickListener(v -> reveal(wait));
+        peek.setVisibility(View.GONE);
+        for (TextView t : new TextView[]{details, share, peek}) tools.addView(t, cell());
+        wait.addView(tools, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+        long t0 = e.now();
         root.postDelayed(new Runnable() {
             @Override public void run() {
                 if (engine != e) return;
-                if (!e.alive()) { fail(e.log()); return; }
+                if (!e.alive()) { crashed(e); return; }
                 if (wait.getParent() != null) {
-                    if (Gl.frames() > 0) { root.removeView(wait); root.setBackgroundColor(Color.BLACK); bars(false); }
-                    else clock.setText(DateUtils.formatElapsedTime((System.currentTimeMillis() - t0) / 1000));
+                    page.update(e);
+                    if (Gl.frames() > 0) peek.setVisibility(View.VISIBLE);
+                    if (e.boot.stage() == Boot.DONE) {
+                        getPreferences(MODE_PRIVATE).edit().putLong("boot", e.now() - t0).apply();
+                        reveal(wait);
+                    }
                 }
-                root.postDelayed(this, 500);
+                root.postDelayed(this, 1000);
             }
-        }, 500);
+        }, 200);
         e.pause(!resumed);
+    }
+
+    /** Takes the progress page away; the screen has been drawing behind it all the time. */
+    private void reveal(View wait) {
+        root.removeView(wait);
+        root.setBackgroundColor(Color.BLACK);
+        bars(false);
+    }
+
+    private void crashed(Engine e) {
+        StringBuilder s = new StringBuilder(e.log());
+        for (String l : e.boot.tail(6)) s.append("\n").append(l);
+        String report = e.report();
+        close();
+        new AlertDialog.Builder(this).setTitle(R.string.failed).setMessage(s).setPositiveButton(android.R.string.ok, null)
+                .setNeutralButton(R.string.b_share, (d, i) -> send(report)).show();
+    }
+
+    private void share(Engine e) { send(e.report()); }
+
+    private void send(String report) {
+        startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report), null));
     }
 
     private LinearLayout.LayoutParams cell() {

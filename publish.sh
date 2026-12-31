@@ -2,7 +2,7 @@
 # tiramidroid'i GitHub'a yükler: depo, imza anahtarı, kod ve APK'yı derleyen sürüm etiketi. Yeniden çalıştırmak güvenlidir.
 set -euo pipefail
 cd "$(dirname "$0")"
-VER=v0.1
+VER=v0.2
 OWNER="${TIRA_OWNER:-TechGuru4Lyfe}"; REPO="$OWNER/tiramidroid"
 for c in git gh openssl base64; do command -v "$c" >/dev/null || { echo "Eksik program: $c  (sudo apt install $c)"; exit 1; }; done
 gh auth status >/dev/null 2>&1 || { echo "Önce giriş yap: gh auth login"; exit 1; }

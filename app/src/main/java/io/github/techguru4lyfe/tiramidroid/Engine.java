@@ -4,10 +4,15 @@ import android.app.ActivityManager;
 import android.content.Context;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.Build;
+import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -17,6 +22,8 @@ import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Starts QEMU with the Android 13 board and talks to it by sockets. The picture comes from Gl. */
 final class Engine {
@@ -33,6 +40,9 @@ final class Engine {
     private volatile boolean stopped, paused;
     private boolean gl;
     volatile boolean started;
+    final Boot boot = new Boot();
+    private int pid;
+    private long pausedAt, pausedFor;
 
     Engine(Context c, int w, int h, int dpi) {
         this.w = w; this.h = h; this.dpi = dpi;
@@ -77,7 +87,7 @@ final class Engine {
                 "-chardev", "socket,id=ctl,server=on,wait=off,path=" + cs, "-mon", "chardev=ctl,mode=readline",
                 "-serial", "file:" + new File(work, "boot.log"), "-chardev", "socket,id=shell,server=on,wait=off,path=" + hs,
                 "-kernel", new File(images, "kernel-ranchu").getPath(), "-initrd", rd.getPath(),
-                "-append", "console=ttyAMA0,38400 quiet audit=0 psi=1 loop.max_part=7 androidboot.hardware=ranchu androidboot.qemu=1"
+                "-append", "console=ttyAMA0,38400 audit=0 psi=1 loop.max_part=7 androidboot.hardware=ranchu androidboot.qemu=1"
                         + " androidboot.boot_devices=a003a00.virtio_mmio androidboot.hardwareegl=emulation"
                         + " androidboot.qemu.gltransport.name=pipe androidboot.debug.hwui.renderer=skiagl"
                         + " androidboot.opengles.version=196608 androidboot.lcd_density=" + dpi
@@ -99,6 +109,7 @@ final class Engine {
         ProcessBuilder b = new ProcessBuilder(a).redirectErrorStream(true).redirectOutput(new File(work, "engine.log"));
         b.environment().put("TMPDIR", c.getCacheDir().getPath());
         process = b.start();
+        boot.begin(now());
         touchOut = connect(ts).getOutputStream();
         LocalSocket control = connect(cs);
         controlOut = control.getOutputStream();
@@ -108,34 +119,83 @@ final class Engine {
         t.start();
         sound = new Sound(connect(ls));
         LocalSocket shell = connect(hs);
-        Thread f = new Thread(() -> finish(shell), "shell");
-        f.setDaemon(true);
-        f.start();
+        daemon("shell", () -> shell(shell));
+        daemon("serial", () -> serial(new File(work, "boot.log")));
         started = true;
         if (stopped) stop(); else if (paused) { sound.pause(true); command("stop"); }
     }
 
-    /** Once Android is up, its own shell sets what an emulated phone needs. */
-    private void finish(LocalSocket shell) {
-        String cmd = "while [ \"$(getprop sys.boot_completed)\" != 1 ]; do sleep 2; done\n"
-                // these talk to system services, which refuse this console as input or output
-                + "(settings put system screen_off_timeout 1800000\n"
-                + "settings put secure immersive_mode_confirmations confirmed\n"
-                + "input keyevent 224\nsleep 15\n"
-                // on a slow start the wallpaper is laid out before the screen's size is known; a change makes Android do it again
-                + "wm size " + w + "x" + (h - 8) + "\nsleep 3\nwm size reset) </dev/null >/dev/null 2>&1\n";
+    private static void daemon(String name, Runnable r) {
+        Thread t = new Thread(r, name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** The guest's shell reports how far Android is and sets a few things, see Boot. */
+    private void shell(LocalSocket shell) {
         try {
             InputStream in = shell.getInputStream();
-            byte[] b = new byte[4096];
+            byte[] b = new byte[8192];
             StringBuilder seen = new StringBuilder();
-            for (int n; seen.indexOf("$ ") < 0; ) {
-                if ((n = in.read(b)) < 0) return;
-                seen.append(new String(b, 0, n, StandardCharsets.ISO_8859_1));
+            boolean sent = false;
+            for (int n; (n = in.read(b)) >= 0; ) {
+                String t = new String(b, 0, n, StandardCharsets.ISO_8859_1);
+                boot.shell(t, now());
+                if (sent) continue;
+                seen.append(t);
+                if (seen.indexOf("$ ") < 0) continue;
+                sent = true;
+                byte[] c = Boot.script(w, h).getBytes(StandardCharsets.US_ASCII);
+                for (int i = 0; i < c.length; i += 32) { shell.getOutputStream().write(c, i, Math.min(32, c.length - i)); Thread.sleep(50); }
             }
-            byte[] c = cmd.getBytes(StandardCharsets.US_ASCII);
-            for (int i = 0; i < c.length; i += 32) { shell.getOutputStream().write(c, i, Math.min(32, c.length - i)); Thread.sleep(50); }
-            while (in.read(b) >= 0) { }
         } catch (IOException | InterruptedException ignored) { }
+    }
+
+    private void serial(File log) {
+        byte[] b = new byte[65536];
+        try {
+            while (!log.exists() && alive()) Thread.sleep(200);
+            try (RandomAccessFile f = new RandomAccessFile(log, "r")) {
+                while (alive() && !stopped) {
+                    for (int n; (n = f.read(b)) > 0; ) boot.serial(new String(b, 0, n, StandardCharsets.ISO_8859_1), now());
+                    Thread.sleep(500);
+                }
+            }
+        } catch (IOException | InterruptedException ignored) { }
+    }
+
+    /** Milliseconds, without the time the guest was paused. */
+    synchronized long now() {
+        long t = SystemClock.elapsedRealtime();
+        return (pausedAt != 0 ? pausedAt : t) - pausedFor;
+    }
+
+    /** Processor time the engine has used so far, in milliseconds; -1 if unknown. */
+    long cpuTime() {
+        try {
+            if (pid == 0) {
+                Matcher m = Pattern.compile("pid=(\\d+)").matcher(String.valueOf(process));
+                if (!m.find()) { pid = -1; return -1; }
+                pid = Integer.parseInt(m.group(1));
+            }
+            if (pid < 0) return -1;
+            String s = new String(Files.readAllBytes(new File("/proc/" + pid + "/stat").toPath()), StandardCharsets.UTF_8);
+            String[] f = s.substring(s.lastIndexOf(')') + 2).split(" ");
+            return (Long.parseLong(f[11]) + Long.parseLong(f[12])) * 1000 / Os.sysconf(OsConstants._SC_CLK_TCK);
+        } catch (IOException | RuntimeException e) { return -1; }
+    }
+
+    /** Everything useful for finding out why a start fails. */
+    String report() {
+        StringBuilder s = new StringBuilder("tiramidroid ").append(BuildConfig.VERSION_NAME).append(", ").append(Build.MODEL).append(", Android ")
+                .append(Build.VERSION.RELEASE).append(", ").append(w).append('x').append(h).append('@').append(dpi)
+                .append("\nstage ").append(boot.stage()).append(", restarts ").append(boot.restarts()).append(", frames ").append(gl ? Gl.frames() : -1)
+                .append(", cpu ms ").append(cpuTime()).append(", alive ").append(alive()).append("\n");
+        for (int i = 0; i < Boot.DONE; i++)
+            if (boot.began(i) != 0) s.append(i).append(": ").append((Math.max(boot.ended(i), boot.began(i)) - boot.began(i)) / 1000).append(" s\n");
+        s.append("\n--- engine\n").append(log()).append("\n\n--- last messages\n");
+        for (String l : boot.tail(400)) s.append(l).append('\n');
+        return s.toString();
     }
 
     private static void disk(List<String> a, String id, File f, String more) {
@@ -190,6 +250,10 @@ final class Engine {
     void pause(boolean p) {
         if (paused == p) return;
         paused = p;
+        synchronized (this) {
+            long t = SystemClock.elapsedRealtime();
+            if (p) pausedAt = t; else { pausedFor += t - pausedAt; pausedAt = 0; }
+        }
         Sound s = sound;
         if (s != null) s.pause(p);
         if (started) command(p ? "stop" : "cont");

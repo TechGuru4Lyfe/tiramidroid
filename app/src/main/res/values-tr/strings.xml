@@ -8,7 +8,6 @@
     <string name="downloading">İndiriliyor… %%%1$d</string>
     <string name="checking">Doğrulanıyor… %%%1$d</string>
     <string name="unpacking">Açılıyor… %%%1$d</string>
-    <string name="starting">Başlatılıyor. İlk açılış birkaç dakika sürer, sonrakiler daha kısa. Uygulamayı açık tut.</string>
     <string name="failed">Olmadı</string>
     <string name="no_space">En az %1$d GB boş alan gerekli.</string>
     <string name="no_gl">Bu telefonun ekran sürücüsünde sanal telefonun ihtiyaç duyduğu bir özellik eksik.</string>
@@ -20,4 +19,25 @@
     <string name="k_up">Ses +</string>
     <string name="k_off">Kapat</string>
     <string name="close_ask">Sanal telefon kapatılsın mı? İçinde yaptıkların kalır, belki son birkaç saniye hariç.</string>
+    <string name="boot_title">Android 13 başlıyor</string>
+    <string name="boot_step">Adım %1$d / %2$d · %3$s</string>
+    <string name="boot_before">Geçen sefer %1$s sürdü. Uygulamadan çıkarsan duraklar.</string>
+    <string name="boot_first">En uzunu ilk açılış. Uygulamadan çıkarsan duraklar.</string>
+    <string name="s_kernel">Çekirdek</string>
+    <string name="s_disks">Diskler ve temel hizmetler</string>
+    <string name="s_code">Sistem kodu derleniyor</string>
+    <string name="s_core">Android\'in özü</string>
+    <string name="s_apps">Uygulamalar taranıp hazırlanıyor</string>
+    <string name="s_services">Sistem hizmetleri</string>
+    <string name="s_home">Ana ekran</string>
+    <string name="d_code">İlk açılışta uzun ve sessiz, sonra kısa</string>
+    <string name="d_apps">%1$d hazırlandı, şimdi %2$s</string>
+    <string name="st_ok">Çalışıyor. Son mesaj %1$d sn önce</string>
+    <string name="st_quiet">%1$s süredir mesaj yok ama motor çalışıyor</string>
+    <string name="st_stuck">Takılmış görünüyor: %1$s süredir mesaj yok ve motor boşta. Günlüğü paylaş.</string>
+    <string name="st_cpu">Motor: işlemci %%%1$d (%%100 = bir çekirdek)</string>
+    <string name="st_restarts">Android çöktü ve %1$d kez kendini yeniden başlattı</string>
+    <string name="b_log">Ayrıntılar</string>
+    <string name="b_share">Günlüğü paylaş</string>
+    <string name="b_peek">Ekranı göster</string>
 </resources>

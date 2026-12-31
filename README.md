@@ -8,6 +8,9 @@ The app was tested on emulators only, not on a phone yet.
 - **Engine:** QEMU 11.1.0 with a small patch (`engine/`) runs Google's official Android 13 emulator image on a virtual ARM64 board. Every instruction is translated, so it is slow: expect several minutes for the first start.
 - **Graphics:** Android 13 needs real OpenGL ES. The guest packs its GL calls into a stream; `gl/renderer.cpp` unpacks them with the decoders of Google's [gfxstream](https://github.com/google/gfxstream) and makes them again with this phone's own graphics driver. This runs in the app itself, apart from the engine.
 
+## Start-up page
+The start is long, so the app shows seven real stages with their times. They come from the kernel's messages and from Android's own `boot_progress` marks, read through the guest's console (`Boot.java`), not from a guess. The page also tells how long ago the last message came and how busy the engine is, so a slow start and a stuck one look different. **Share log** sends all of it as text.
+
 ## What works
 Tested on emulators: home screen, app list, settings, notification shade, touch, wallpaper, shared graphics driver, unpacking of the system files.
 
